@@ -367,7 +367,7 @@ fi
 
 composer vendor-expose
 
-[ -d "$TEMP_PATH" ] && $SUDO rm -rf "${TEMP_PATH:?}/*"
+[ -d "$TEMP_PATH" ] && $SUDO rm -rf "${TEMP_PATH:?}"/*
 [ -d public/.cache ] && $SUDO rm -rf public/.cache/*
 
 recordcommit "Finished release of $branch_name"
