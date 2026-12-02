@@ -274,12 +274,49 @@ echo "${SS_ENVIRONMENT_TYPE^^} environment"
 # Back up ALL local (tracked) changes as a diff — the safety record for both paths.
 # Untracked files (anything not in git) are never touched by what follows, so they
 # are always kept on disk.
-if ! git diff HEAD --quiet; then
-    TIMESTAMP=$(date +"%d-%m-%y-%H%M")
-    git diff HEAD >"pre-upgrade-${TIMESTAMP}.diff"
-    echo "Changes detected: Saved to pre-upgrade-${TIMESTAMP}.diff"
+DIFFS_DIR="_diffs"
+mkdir -p "$DIFFS_DIR"
+touch "$DIFFS_DIR/_manifest_exclude"
+# Remove diffs older than three weeks
+find "$DIFFS_DIR" -maxdepth 1 -type f -name '*.diff' -mtime +21 -delete
+
+TIMESTAMP=$(date +"%d-%m-%y-%H%M")
+DIFF_FILE="$DIFFS_DIR/pre-upgrade-${TIMESTAMP}.diff"
+DIFF_TMP=$(mktemp)
+
+# Project changes
+git diff HEAD >"$DIFF_TMP"
+
+# Changes inside vendor modules (each is its own git repo when installed from source).
+# Paths are prefixed with vendor/<module>/ so the diff applies from the project root.
+for moduleGit in vendor/*/*/.git; do
+    [ -e "$moduleGit" ] || continue
+    moduleDir=$(dirname "$moduleGit")
+    if ! git -C "$moduleDir" diff HEAD --quiet 2>/dev/null; then
+        {
+            echo "# ===== Vendor module changes: $moduleDir ====="
+            git -C "$moduleDir" diff HEAD \
+                --src-prefix="a/$moduleDir/" --dst-prefix="b/$moduleDir/"
+        } >>"$DIFF_TMP"
+    fi
+done
+
+# Dist-installed modules have no .git, so ask Composer: it compares vendor/ against
+# the original package archive (from its cache) and lists modified files.
+COMPOSER_STATUS=$(composer status -v --no-interaction 2>&1 | grep -v '^Composer is operating' || true)
+if echo "$COMPOSER_STATUS" | grep -q 'You have changes'; then
+    {
+        echo "# ===== Composer status (modified vendor files, file list only) ====="
+        echo "$COMPOSER_STATUS" | sed 's/^/# /'
+    } >>"$DIFF_TMP"
+fi
+
+if [ -s "$DIFF_TMP" ]; then
+    mv "$DIFF_TMP" "$DIFF_FILE"
+    echo "Changes detected: Saved to $DIFF_FILE"
 else
-    echo "Working directory clean: No diff created."
+    rm -f "$DIFF_TMP"
+    echo "Working directory and vendor modules clean: No diff created."
 fi
 
 if [ "$SS_ENVIRONMENT_TYPE" == "dev" ]; then
