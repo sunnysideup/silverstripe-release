@@ -1,37 +1,54 @@
 #!/bin/bash
 
+# errtrace: the ERR trap below also fires inside functions, subshells and $(...)
+set -E
+
 # Display help
 display_help() {
     cat <<EOF
 Usage:
-  vendor/bin/sake-release [branch...]
+  vendor/bin/sake-release [options] [branch]
 
 What it does:
     Runs a git pull, composer update, dev/build and optionally backups the site.
     You can also import an sspak file, set permissions, update composer, include dev packages and run as a different user.
     If installed, it will also run vendor/bin/sake dev/tasks/Firesphere-CSPHeaders-Tasks-SRIRefreshTask
-    If the environment is not 'dev', it will also flush the front-end (apache cache).
+    Must be run from the project root (the folder with composer.json and .env).
 
 .env variables used:
     SS_ENVIRONMENT_TYPE
-    SS_RELEASE_FRONT_END (set to false to skip front-end flush)
-    SS_BASE_URL (for front-end flush)
+    TEMP_PATH (optional, cache folder to clear; must be a *cache* folder)
 
-    FIA_RELEASE_PING_URL (optional, url to ping after release)
+    FIA_RELEASE_PING_URL (optional, url to ping after a successful release)
     SS_RELEASE_BRANCH (optional)
-    TEMP_PATH (optional, to clean up)
+    SS_RELEASE_LOCK_TIMEOUT (optional, seconds to wait for another running release, default 900)
+    SS_RELEASE_FAIL_EMAIL (optional, address(es) to email when a release fails, comma separated)
+    SS_RELEASE_FAIL_SMTP (optional, SMTP server for that email, e.g. smtp://user:pass@smtp.example.com:587;
+                          default: the site's own MAILER_DSN. Needs only curl, no mail packages)
+    SS_RELEASE_FAIL_EMAIL_FROM (optional, sender address; default: SS_SEND_ALL_EMAILS_FROM, then the first recipient)
+    SS_RELEASE_FAIL_WEBHOOK (optional, Slack-style webhook URL, gets {"text": "..."} on failure)
     SS_IMPORT_SSPAK_EVERY_TIME (optional, set to a file name to import sspak every time)
 
 Options:
    -a    Backup db (default: no) - append 'all' to also back up the files
    -o    Backup db only (default: no) - append 'all' to also back up the files
    -e    Override environment type set in .env
-   -i    Import an sspak file (default: no import)
-   -w    Run as specified user (default: no, set to a user like www-data)
+   -i    Import an sspak file, then release (a backup is always taken first)
+   -w    Run as specified user (default: no; '-w' on its own means www-data)
    -p    Set permissions (user default: www-data)
    -u    Composer update instead of install
    -d    Include dev packages
+   -t    Send a test failure notification (email/webhook/syslog) and exit
    -h    Show this help
+
+Backups are saved as ./__backups/backup-YYYYMMDD-HHMMSS.sspak and kept for 21 days.
+The full output of every run is saved in ./_release_logs/ (kept for 21 days).
+
+When a release fails:
+    git fetch, composer and dev/build are retried once automatically. If it still
+    fails, nothing is rolled back: you get a red banner, an email/webhook (if set),
+    a syslog entry and a .release-failed file with the details and the commit the
+    site was on before. The next run shows that file again until a release succeeds.
 
 Examples:
    # Backup & release
@@ -49,54 +66,332 @@ Examples:
    # Release, with new data
    vendor/bin/sake-release -i new-data.sspak
 EOF
+    exit 0
+}
+
+# ---------------------------------------------------------------------------
+# State used when reporting a failure
+# ---------------------------------------------------------------------------
+releaseStarted=false     # becomes true once we hold the lock; failures before that are plain errors
+currentStep="starting"
+branch_name=""
+PREV_COMMIT=""
+BACKUP_FILE=""
+backupMade=false
+DIFF_SAVED="none"
+RUN_LOG=""
+RED="" YELLOW="" GREEN="" RESET=""
+if [ -t 1 ]; then
+    RED=$'\e[1;31m' YELLOW=$'\e[1;33m' GREEN=$'\e[1;32m' RESET=$'\e[0m'
+fi
+
+step() {
+    currentStep=$1
+    echo
+    echo "==> $1"
+}
+
+warn() {
+    echo "${YELLOW}WARNING: $*${RESET}" >&2
+}
+
+json_escape() {
+    local s=$1
+    s=${s//\\/\\\\}
+    s=${s//\"/\\\"}
+    s=${s//$'\t'/\\t}
+    s=${s//$'\r'/}
+    s=${s//$'\n'/\\n}
+    printf '%s' "$s"
+}
+
+# Send the failure everywhere we can. Every channel is optional and can't hang.
+notify_failure() {
+    local subject=$1 body=$2 payload
+    logger -t sake-release -p user.err "$subject" 2>/dev/null || true
+
+    if [ -n "${SS_RELEASE_FAIL_WEBHOOK:-}" ]; then
+        payload=$(printf '{"text":"%s"}' "$(json_escape "$subject"$'\n'"$body")")
+        if command -v curl &>/dev/null; then
+            curl -fsS -m 20 -H 'Content-Type: application/json' -d "$payload" \
+                "$SS_RELEASE_FAIL_WEBHOOK" >/dev/null || warn "the failure webhook could not be sent"
+        else
+            wget -q -O /dev/null --timeout=20 --tries=1 --header='Content-Type: application/json' \
+                --post-data="$payload" "$SS_RELEASE_FAIL_WEBHOOK" || warn "the failure webhook could not be sent"
+        fi
+    fi
+
+    if [ -n "${SS_RELEASE_FAIL_EMAIL:-}" ]; then
+        local dsn=${SS_RELEASE_FAIL_SMTP:-${MAILER_DSN:-}}
+        if [[ $dsn == smtp://* || $dsn == smtps://* ]] && command -v curl &>/dev/null; then
+            send_smtp_mail "$dsn" "$SS_RELEASE_FAIL_EMAIL" "$subject" "$body" ||
+                warn "the failure email could not be sent through the SMTP server in ${SS_RELEASE_FAIL_SMTP:+SS_RELEASE_FAIL_SMTP}${SS_RELEASE_FAIL_SMTP:-MAILER_DSN}"
+        elif command -v mail &>/dev/null; then
+            printf '%s\n' "$body" | timeout 30 mail -s "$subject" "$SS_RELEASE_FAIL_EMAIL" ||
+                warn "the failure email could not be sent"
+        elif command -v sendmail &>/dev/null; then
+            printf 'To: %s\nSubject: %s\n\n%s\n' "$SS_RELEASE_FAIL_EMAIL" "$subject" "$body" |
+                timeout 30 sendmail -t || warn "the failure email could not be sent"
+        else
+            warn "SS_RELEASE_FAIL_EMAIL is set but there is no way to send email: set SS_RELEASE_FAIL_SMTP (or MAILER_DSN) in .env, e.g. smtp://user:password@smtp.example.com:587"
+        fi
+    fi
+}
+
+# Decode %XX escapes (user names and passwords in a DSN are URL-encoded)
+url_decode() {
+    local s=${1//\\/\\\\}
+    printf '%b' "${s//%/\\x}"
+}
+
+# Escape a value for a double-quoted curl config file entry
+curl_config_quote() {
+    local s=${1//\\/\\\\}
+    printf '"%s"' "${s//\"/\\\"}"
+}
+
+# Send a plain-text email with curl through an SMTP server given as a Symfony-style
+# DSN: smtp://user:pass@host:587 (STARTTLS) or smtps://user:pass@host:465 (TLS).
+# The password goes to curl through a config "file", so it never shows up in `ps`.
+send_smtp_mail() {
+    local dsn=$1 to=$2 subject=$3 body=$4
+    [[ $dsn =~ ^(smtps?)://((.*)@)?([^@:/?]+)(:([0-9]+))?([/?].*)?$ ]] || return 1
+    local scheme=${BASH_REMATCH[1]} userinfo=${BASH_REMATCH[3]} host=${BASH_REMATCH[4]} port=${BASH_REMATCH[6]}
+    local url from addr user pass config=""
+    local tls=() rcpt=()
+
+    if [ "$scheme" = smtps ] || [ "$port" = 465 ]; then
+        url="smtps://$host:${port:-465}"
+    else
+        url="smtp://$host:${port:-25}"
+        # Port 587 must use STARTTLS; elsewhere use it when the server offers it
+        # (the same as Silverstripe/Symfony mailer does)
+        tls=(--ssl)
+        [ "$port" = 587 ] && tls=(--ssl-reqd)
+    fi
+    if [ -n "$userinfo" ]; then
+        user=$(url_decode "${userinfo%%:*}")
+        pass=""
+        [[ $userinfo == *:* ]] && pass=$(url_decode "${userinfo#*:}")
+        config="user = $(curl_config_quote "$user:$pass")"
+    fi
+
+    from=${SS_RELEASE_FAIL_EMAIL_FROM:-${SS_SEND_ALL_EMAILS_FROM:-${to%%,*}}}
+    IFS=',' read -ra addrs <<<"$to"
+    for addr in "${addrs[@]}"; do
+        addr=${addr//[[:space:]]/}
+        [ -n "$addr" ] && rcpt+=(--mail-rcpt "$addr")
+    done
+
+    printf 'From: %s\nTo: %s\nSubject: %s\nDate: %s\nMIME-Version: 1.0\nContent-Type: text/plain; charset=UTF-8\n\n%s\n' \
+        "$from" "$to" "$subject" "$(date -R)" "$body" |
+        timeout 40 curl -sS --max-time 30 --crlf "${tls[@]}" --config <(printf '%s\n' "$config") \
+            --mail-from "$from" "${rcpt[@]}" --upload-file - "$url"
+}
+
+# Stop the release and make a lot of noise about it. Nothing is rolled back.
+fail() {
+    local reason=$1
+    # Inside a subshell or $(...): report and leave; the main script then fails in turn
+    if [ "$BASHPID" != "$$" ]; then
+        echo "Error: $reason" >&2
+        exit 1
+    fi
+    trap - ERR INT TERM
+    trap '' PIPE # a lost terminal must not stop us from recording the failure
+    if [ "$releaseStarted" != true ]; then
+        echo "${RED}Error: $reason${RESET}" >&2
+        exit 1
+    fi
+
+    local action="RELEASE" host now currentCommit backupInfo body subject lastOutput=""
+    [ "${backupOnly:-false}" = true ] && action="BACKUP"
+    host=$(hostname -f 2>/dev/null || hostname)
+    now=$(date '+%Y-%m-%d %H:%M:%S')
+    currentCommit=$(git rev-parse HEAD 2>/dev/null || echo unknown)
+    backupInfo="none taken this run"
+    [ "$backupMade" = true ] && backupInfo=$BACKUP_FILE
+    subject="$action FAILED: ${branch_name:-?} on $host:$PWD"
+    body="Time:        $now
+Site:        $host:$PWD
+Branch:      ${branch_name:-?}
+Failed step: $currentStep
+Error:       $reason
+Code before: ${PREV_COMMIT:-unknown}
+Code now:    $currentCommit
+DB backup:   $backupInfo
+Local diff:  $DIFF_SAVED
+Full output: ${RUN_LOG:-n/a}"
+
+    # Record first: these survive even if the terminal or SSH session is gone
+    printf '%s\n' "$body" >.release-failed 2>/dev/null || true
+    printf '=== %s FAILED ===\n%s\n' "$action" "$body" >>release.log 2>/dev/null || true
+    if [ -n "$RUN_LOG" ] && [ -f "$RUN_LOG" ]; then
+        lastOutput=$(tail -n 40 "$RUN_LOG" | tr -d '\000-\010\013\014\016-\037')
+    fi
+    notify_failure "$subject" "$body"$'\n\n'"Last output:"$'\n'"$lastOutput"
+
+    {
+        printf '\a'
+        echo
+        echo "${RED}################################################################"
+        echo "#"
+        echo "#   !!!  $action FAILED  !!!"
+        echo "#"
+        echo "################################################################${RESET}"
+        echo "$body"
+        echo
+        echo "Nothing has been rolled back. Fix the problem and run the release again."
+        if [ -n "$PREV_COMMIT" ] && [ "$PREV_COMMIT" != "$currentCommit" ]; then
+            echo "To put the previous code back by hand:"
+            echo "   git reset --hard $PREV_COMMIT"
+            echo "   composer install --no-dev --optimize-autoloader && vendor/bin/sake dev/build flush=all"
+            echo "   (dev/build may already have changed the database; the DB backup above can restore it)"
+        fi
+        echo "${RED}################################################################${RESET}"
+    } >&2
     exit 1
 }
 
-# Function to prepare the backup directory and download ssbak if needed
-prepare_backup_tools() {
-    mkdir -p ./__backups && cd ./__backups
-
-    if [ -f ssbak ] && [ "$(find ssbak -mtime -7)" ]; then
-        echo "ssbak is up-to-date, skipping download."
-    else
-        echo "Downloading latest ssbak..."
-        rm -f ssbak_linux_amd64.tar.gz LICENSE README.md ssbak
-        rm ssbak_linux_amd64.tar.gz -f
-        rm ssbak_linux_amd64.tar.gz.1 -f
-        rm ssbak_linux_amd64.tar.gz.2 -f
-        wget -q https://github.com/axllent/ssbak/releases/latest/download/ssbak_linux_amd64.tar.gz
-        tar zxvf ssbak_linux_amd64.tar.gz && chmod +x ./ssbak
-        rm -f ssbak_linux_amd64.tar.gz LICENSE README.md
-    fi
-    cd ..
+die() {
+    fail "$*"
 }
+
+# Run a command; if it fails, wait and try exactly once more. Only used for steps
+# that are safe to repeat (fetching, composer, dev/build).
+retry_once() {
+    if "$@"; then
+        return 0
+    fi
+    warn "'$*' failed - retrying once in 15 seconds..."
+    sleep 15
+    "$@" || fail "'$*' failed twice"
+}
+
+# Fails unless option $1 was given a value ($2) that isn't another option
+need_value() {
+    if [ -z "${2:-}" ] || [[ $2 == -* ]]; then
+        die "option $1 needs a value (see -h)"
+    fi
+}
+
+# Read only the keys we need from .env. Values are taken literally (never executed
+# or expanded), so passwords with $ or spaces elsewhere in .env can't break this.
+ENV_KEYS="SS_ENVIRONMENT_TYPE SS_RELEASE_BRANCH SS_RELEASE_LOCK_TIMEOUT SS_RELEASE_FAIL_EMAIL SS_RELEASE_FAIL_EMAIL_FROM SS_RELEASE_FAIL_SMTP MAILER_DSN SS_SEND_ALL_EMAILS_FROM SS_RELEASE_FAIL_WEBHOOK FIA_RELEASE_PING_URL TEMP_PATH SS_IMPORT_SSPAK_EVERY_TIME"
+load_env() {
+    local line key value
+    while IFS= read -r line || [ -n "$line" ]; do
+        line=${line%$'\r'}
+        [[ $line =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*=[[:space:]]*(.*)$ ]] || continue
+        key=${BASH_REMATCH[2]}
+        value=${BASH_REMATCH[3]}
+        case " $ENV_KEYS " in
+        *" $key "*) ;;
+        *) continue ;;
+        esac
+        if [[ $value =~ ^\"(.*)\"[[:space:]]*(#.*)?$ ]]; then
+            value=${BASH_REMATCH[1]}
+        elif [[ $value =~ ^\'(.*)\'[[:space:]]*(#.*)?$ ]]; then
+            value=${BASH_REMATCH[1]}
+        else
+            value=${value%%[[:space:]]#*}            # strip inline comment
+            value=${value%"${value##*[![:space:]]}"} # strip trailing spaces
+        fi
+        printf -v "$key" '%s' "$value"
+    done <./.env
+}
+
+# Prepare the backup directory and download ssbak if needed.
+# Runs in a subshell ( ... ) so the cd can never leak into the rest of the script.
+prepare_backup_tools() (
+    mkdir -p ./__backups
+    cd ./__backups || exit 1
+
+    if [ -x ssbak ] && [ -n "$(find ssbak -mtime -7)" ]; then
+        echo "ssbak is up-to-date, skipping download."
+        exit 0
+    fi
+
+    case "$(uname -m)" in
+    x86_64) arch=amd64 ;;
+    aarch64 | arm64) arch=arm64 ;;
+    *)
+        echo "Error: no ssbak download known for architecture $(uname -m)" >&2
+        exit 1
+        ;;
+    esac
+
+    echo "Downloading latest ssbak ($arch)..."
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    if ! wget -q -O "$tmp/ssbak.tgz" "https://github.com/axllent/ssbak/releases/latest/download/ssbak_linux_${arch}.tar.gz"; then
+        if [ -x ssbak ]; then
+            echo "Warning: ssbak download failed, using the existing copy." >&2
+            exit 0
+        fi
+        echo "Error: ssbak download failed." >&2
+        exit 1
+    fi
+    # Extract only the binary, never LICENSE/README.md, into a temp dir
+    tar -xzf "$tmp/ssbak.tgz" -C "$tmp" ssbak
+    chmod +x "$tmp/ssbak"
+    mv -f "$tmp/ssbak" ./ssbak
+    # tar keeps the release's build date; reset it so the 7-day check above works
+    touch ./ssbak
+)
 
 recordcommit() {
     {
         echo "========================="
         echo "$1"
         echo "========================="
-        echo "Time: $(date '+%Y-%m-%d %H:%M:%S') - START UPDATE:"
+        echo "Time: $(date '+%Y-%m-%d %H:%M:%S')"
         echo "Branch: $(git rev-parse --abbrev-ref HEAD)"
         git log -1 --format="Commit: %H%nMessage: %s%nAuthor: %an%nDate: %ad"
-        git describe --all --long
+        git describe --all --long || true
     } >>release.log
 }
+
+# Clear TEMP_PATH, but only if it really is a cache folder: its name must contain
+# "cache" and it must not be the project root or a parent of it.
+clear_temp_path() {
+    [ -n "${TEMP_PATH:-}" ] && [ -d "$TEMP_PATH" ] || return 0
+    local real projectRoot
+    real=$(realpath "$TEMP_PATH")
+    projectRoot=$(realpath .)
+    if [[ $(basename "$real") == *cache* ]] && [[ $projectRoot != "$real" && $projectRoot != "$real"/* ]]; then
+        echo "Clearing cache: $real"
+        $SUDO rm -rf "${real:?}"/*
+    else
+        warn "TEMP_PATH '$TEMP_PATH' does not look like a cache folder - not clearing it."
+    fi
+}
+
+# Any unhandled command failure, or the release being interrupted, ends up in fail()
+trap 'fail "command failed on line $LINENO: $BASH_COMMAND"' ERR
+trap 'fail "interrupted (CTRL+C)"' INT
+trap 'fail "terminated (SIGTERM)"' TERM
+# A dropped SSH connection must not leave a half-finished release: ignore it and
+# finish (output still goes to _release_logs/, failures are still emailed/posted).
+trap '' HUP
+# Remove the temporary diff file however we exit
+trap 'rm -f "${DIFF_TMP:-}"' EXIT
 
 SUDO=""
 command -v sudo &>/dev/null && SUDO="sudo"
 
-# check .env file
-if [ -f ./.env ]; then
-    # Fail hard if .env can't be loaded — a release must not run with missing config
-    source ./.env || {
-        echo "Error: Failed to load .env. Check for typos!" >&2
-        exit 1
-    }
-else
-    echo "No .env file found"
-    exit 1
+# Every path below is relative, so make sure we are in the project root
+if [ ! -f ./.env ]; then
+    die "No .env file found. Run this from the project root."
 fi
+if [ ! -f ./composer.json ]; then
+    die "No composer.json found. Run this from the project root."
+fi
+git rev-parse --is-inside-work-tree &>/dev/null || die "this folder is not a git checkout."
+load_env
+
+# NOTE: 'import' is reset to false under "Default variables" below, so this block
+# never actually imports. That is intentional: importing would overwrite live data.
 if [ -n "$SS_IMPORT_SSPAK_EVERY_TIME" ] && [ -f "$SS_IMPORT_SSPAK_EVERY_TIME" ]; then
     echo "Importing sspak file $SS_IMPORT_SSPAK_EVERY_TIME"
     import=true
@@ -119,23 +414,28 @@ includeDevPackages=false
 otherOptions=()
 wwwDataUser=""
 import=false
-importOnly=false
 
 # Parse arguments
 while [[ $# -gt 0 ]]; do
     case "$1" in
     -w)
-        wwwDataUser=${2:-"www-data"}
-        shift 2
+        if [ -n "${2:-}" ] && [[ $2 != -* ]]; then
+            wwwDataUser=$2
+            shift 2
+        else
+            wwwDataUser="www-data"
+            shift
+        fi
         ;;
     -e)
+        need_value "$1" "${2:-}"
         SS_ENVIRONMENT_TYPE="$2"
         shift 2
         ;;
     -i)
+        need_value "$1" "${2:-}"
         SS_IMPORT_SSPAK_EVERY_TIME="$2"
         import=true
-        importOnly=true
         shift 2
         ;;
     -a)
@@ -168,7 +468,17 @@ while [[ $# -gt 0 ]]; do
         composerUpdate=true
         shift
         ;;
-    -h) display_help ;;
+    -t)
+        if [ -z "${SS_RELEASE_FAIL_EMAIL:-}${SS_RELEASE_FAIL_WEBHOOK:-}" ]; then
+            warn "neither SS_RELEASE_FAIL_EMAIL nor SS_RELEASE_FAIL_WEBHOOK is set in .env; only syslog will get this"
+        fi
+        notify_failure "TEST: sake-release notification from $(hostname -f 2>/dev/null || hostname):$PWD" \
+            "This is a test. If a release fails, a message like this is sent with the details."
+        echo "Test notification sent (check for warnings above)."
+        exit 0
+        ;;
+    -h | --help) display_help ;;
+    -*) die "unknown option '$1' (see -h)" ;;
     *)
         otherOptions+=("$1")
         shift
@@ -176,23 +486,65 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-RUN_AS=""
-[ -n "$wwwDataUser" ] && [ -n "$SUDO" ] && RUN_AS="sudo -u $wwwDataUser"
-
-# Always clean up the lock file, however we exit (normal, error, or `|| exit 1`)
-trap 'rm -f release-running' EXIT
-# Report and stop on any unhandled command failure
-trap 'echo "An error occurred." >&2; exit 1' ERR
-
-# If release is running, wait
-if [ -f "release-running" ]; then
-    echo "Release in progress, sleeping 5 minutes (CTRL+C to interrupt)"
-    sleep 300
-    echo "Resuming"
+if [ "${#otherOptions[@]}" -gt 1 ]; then
+    die "only one branch can be given, got: ${otherOptions[*]}"
 fi
 
+# Work out who runs sake (and the permission fixes). RUN_AS is an array so it is
+# safe to expand as "${RUN_AS[@]}" whether it is empty or not.
+RUN_AS=()
+runAsWebUser=false
+if [ -n "$wwwDataUser" ]; then
+    id -u "$wwwDataUser" &>/dev/null || die "user '$wwwDataUser' does not exist (did you mean a branch? Put -w last or give it a user)"
+    if [ "$(id -un)" = "$wwwDataUser" ]; then
+        runAsWebUser=true
+    elif [ -n "$SUDO" ]; then
+        RUN_AS=(sudo -u "$wwwDataUser")
+        runAsWebUser=true
+    else
+        warn "sudo is not available, running as $(id -un) instead of $wwwDataUser"
+    fi
+fi
+
+# Only one release at a time. flock is atomic and the lock is released automatically
+# when this script exits, however it exits, so it can never go stale.
+LOCK_TIMEOUT=${SS_RELEASE_LOCK_TIMEOUT:-900}
+[[ $LOCK_TIMEOUT =~ ^[0-9]+$ ]] || die "SS_RELEASE_LOCK_TIMEOUT must be a number of seconds"
+exec 9>.release.lock
+if ! flock -n 9; then
+    echo "Release in progress, waiting up to ${LOCK_TIMEOUT} seconds for it to finish (CTRL+C to interrupt)"
+    flock -w "$LOCK_TIMEOUT" 9 || die "the other release is still running, giving up."
+    echo "Resuming"
+fi
+# Marker file used by older versions of this script
+rm -f release-running
+
+# From here on every failure is reported loudly
+releaseStarted=true
+
+# Keep the full output of this run (shown on screen as well)
+mkdir -p _release_logs
+find _release_logs -maxdepth 1 -type f -name 'release-*.log' -mtime +21 -delete
+RUN_LOG="_release_logs/release-$(date +%Y%m%d-%H%M%S).log"
+# tee ignores CTRL+C and a lost terminal (and keeps writing the log file), so the
+# failure report always makes it into the log.
+exec > >(
+    trap '' HUP
+    exec tee -a -i --output-error=warn "$RUN_LOG" 9>&-
+) 2>&1
+
+if [ -f .release-failed ]; then
+    echo "${YELLOW}################################################################"
+    echo "#  NOTE: the previous release did not finish successfully:"
+    echo "################################################################${RESET}"
+    sed 's/^/   /' .release-failed
+    echo
+fi
+
+PREV_COMMIT=$(git rev-parse HEAD)
+
 # Start release
-touch release-running release.log
+touch release.log
 
 branch_name=${otherOptions[0]:-${SS_RELEASE_BRANCH:-$SS_ENVIRONMENT_TYPE}}
 
@@ -220,72 +572,80 @@ local)
     ;;
 esac
 
-# Check if the import file is the same as the backup file
-if [ "$import" = true ] && [ "$SS_IMPORT_SSPAK_EVERY_TIME" == "./__backups/backup.sspak" ]; then
-    echo "Error: The import file cannot be the same as the backup file. Exiting."
-    exit 1
-fi
+BACKUP_FILE="./__backups/backup-$(date +%Y%m%d-%H%M%S).sspak"
 
-# Optional backup
-if [ "$backup" = true ] || [ "$import" = true ]; then
-    prepare_backup_tools
-    if [ "$backupFilesAsWell" = true ]; then
-        ./__backups/ssbak save ./__backups/backup.sspak ./mysite
-    else
-        ./__backups/ssbak save --db ./__backups/backup.sspak ./mysite
-    fi
-    echo "Backup complete, please check ./__backups/backup.sspak"
-    if [ "$backupOnly" = true ]; then
-        rm release-running -f
-        exit 0
-    fi
-fi
-
-# Optional import
+# Check the import file before doing anything else
 if [ "$import" = true ]; then
-    prepare_backup_tools
     if [ ! -f "$SS_IMPORT_SSPAK_EVERY_TIME" ]; then
-        echo "Error: SSPak file '$SS_IMPORT_SSPAK_EVERY_TIME' not found. Exiting."
-        exit 1
+        die "SSPak file '$SS_IMPORT_SSPAK_EVERY_TIME' not found. Exiting."
     fi
+    if [ "$(realpath "$SS_IMPORT_SSPAK_EVERY_TIME")" = "$(realpath -m "$BACKUP_FILE")" ]; then
+        die "The import file cannot be the same as the backup file. Exiting."
+    fi
+fi
 
-    echo "Importing SSPak file: $SS_IMPORT_SSPAK_EVERY_TIME"
-    ./__backups/ssbak load "$SS_IMPORT_SSPAK_EVERY_TIME" .
-    echo "Import complete."
-    if [ "$importOnly" = true ]; then
-        rm release-running -f
+# Optional backup (always taken before an import)
+if [ "$backup" = true ] || [ "$import" = true ]; then
+    step "Backup"
+    prepare_backup_tools
+    saveArgs=()
+    [ "$backupFilesAsWell" = true ] || saveArgs+=(--db)
+    # ssbak save <webroot> <sspak file>
+    ./__backups/ssbak save "${saveArgs[@]}" . "$BACKUP_FILE"
+    backupMade=true
+    echo "Backup complete, please check $BACKUP_FILE"
+    # Keep three weeks of backups (the one just made is always kept)
+    find ./__backups -maxdepth 1 -type f -name 'backup-*.sspak' -mtime +21 -delete
+    if [ "$backupOnly" = true ]; then
         exit 0
     fi
+fi
+
+# A release is now under way. If this script is killed outright (kill -9, power loss),
+# this note stays behind and the next run shows it. Removed when the release succeeds.
+printf 'Release of %s started %s from commit %s and did not finish.\n' \
+    "$branch_name" "$(date '+%Y-%m-%d %H:%M:%S')" "$PREV_COMMIT" >.release-failed
+
+# Optional import, then carry on with the release (which runs dev/build)
+if [ "$import" = true ]; then
+    step "Import"
+    echo "Importing SSPak file: $SS_IMPORT_SSPAK_EVERY_TIME"
+    # ssbak load <sspak file> <webroot>
+    ./__backups/ssbak load "$SS_IMPORT_SSPAK_EVERY_TIME" .
+    echo "Import complete, continuing with release."
 fi
 
 recordcommit "Starting release of $branch_name"
 
+step "Fetching code"
 # Ensure branch exists
 if ! git show-ref --verify --quiet "refs/heads/$branch_name"; then
     echo "Branch '$branch_name' not found. Fetching..."
-    git fetch --all || exit 1
+    retry_once git fetch --all
 else
     echo "Fetching latest changes for '$branch_name'..."
-    git fetch origin "$branch_name"
+    retry_once git fetch origin "$branch_name"
 fi
+git rev-parse --verify --quiet "origin/$branch_name" >/dev/null ||
+    die "branch '$branch_name' does not exist on origin."
 
 echo "${SS_ENVIRONMENT_TYPE^^} environment"
 
+step "Saving local changes"
 # Back up ALL local (tracked) changes as a diff — the safety record for both paths.
-# Untracked files (anything not in git) are never touched by what follows, so they
-# are always kept on disk.
+# --binary makes changed images/fonts restorable too (git apply restores them).
 DIFFS_DIR="_diffs"
 mkdir -p "$DIFFS_DIR"
 touch "$DIFFS_DIR/_manifest_exclude"
-# Remove diffs older than three weeks
-find "$DIFFS_DIR" -maxdepth 1 -type f -name '*.diff' -mtime +21 -delete
+# Remove saved diffs/files older than three weeks
+find "$DIFFS_DIR" -maxdepth 1 -type f \( -name '*.diff' -o -name '*.tar.gz' \) -mtime +21 -delete
 
 TIMESTAMP=$(date +"%d-%m-%y-%H%M")
 DIFF_FILE="$DIFFS_DIR/pre-upgrade-${TIMESTAMP}.diff"
 DIFF_TMP=$(mktemp)
 
 # Project changes
-git diff HEAD >"$DIFF_TMP"
+git diff --binary HEAD >"$DIFF_TMP"
 
 # Changes inside vendor modules (each is its own git repo when installed from source).
 # Paths are prefixed with vendor/<module>/ so the diff applies from the project root.
@@ -295,7 +655,7 @@ for moduleGit in vendor/*/*/.git; do
     if ! git -C "$moduleDir" diff HEAD --quiet 2>/dev/null; then
         {
             echo "# ===== Vendor module changes: $moduleDir ====="
-            git -C "$moduleDir" diff HEAD \
+            git -C "$moduleDir" diff --binary HEAD \
                 --src-prefix="a/$moduleDir/" --dst-prefix="b/$moduleDir/"
         } >>"$DIFF_TMP"
     fi
@@ -313,52 +673,86 @@ fi
 
 if [ -s "$DIFF_TMP" ]; then
     mv "$DIFF_TMP" "$DIFF_FILE"
+    DIFF_SAVED=$DIFF_FILE
     echo "Changes detected: Saved to $DIFF_FILE"
 else
     rm -f "$DIFF_TMP"
     echo "Working directory and vendor modules clean: No diff created."
 fi
 
+step "Updating code"
 if [ "$SS_ENVIRONMENT_TYPE" == "dev" ]; then
     # DEV: keep local work. Only force origin's public/.htaccess, then pull.
     git checkout -- public/.htaccess 2>/dev/null || true
-    git checkout "$branch_name" || exit 1
+    git checkout "$branch_name" || die "could not switch to branch '$branch_name' (local changes in the way?)"
 
-    # Pull — don't exit on failure yet, since a conflict may only be htaccess
-    if ! git pull origin "$branch_name"; then
+    # Pull — don't exit on failure yet, since a conflict may only be htaccess.
+    # Always merge (never rebase, whatever pull.rebase / pull.ff say) and never
+    # open an editor for the merge message.
+    pullArgs=(--no-rebase --ff --no-edit origin "$branch_name")
+    if ! git pull "${pullArgs[@]}"; then
         # Pull failed but left NO unmerged files → not a conflict
         # (network, diverged branches, "local changes would be overwritten", etc.)
         if ! git ls-files -u | grep -q .; then
-            echo "git pull failed with no merge conflict — aborting." >&2
-            exit 1
+            warn "git pull failed without a merge conflict - retrying once in 15 seconds..."
+            sleep 15
+            git pull "${pullArgs[@]}" || die "git pull failed (see the output above)."
+        else
+            # Resolve htaccess in favour of origin (theirs = incoming side of a merge)
+            if git ls-files -u -- public/.htaccess | grep -q .; then
+                git checkout --theirs -- public/.htaccess
+                git add public/.htaccess
+            fi
+            # Any OTHER unmerged files = a real conflict → abort loudly
+            if git ls-files -u | grep -q .; then
+                git merge --abort 2>/dev/null || true
+                die "merge conflict beyond public/.htaccess - merge aborted, nothing changed."
+            fi
+            # Only htaccess conflicted; finish the merge that git paused
+            git commit --no-edit || die "could not commit the .htaccess merge."
         fi
-        # Resolve htaccess in favour of origin (theirs = incoming side of a merge)
-        if git ls-files -u -- public/.htaccess | grep -q .; then
-            git checkout --theirs -- public/.htaccess
-            git add public/.htaccess
-        fi
-        # Any OTHER unmerged files = a real conflict → abort loudly
-        if git ls-files -u | grep -q .; then
-            echo "Merge conflict beyond public/.htaccess — aborting." >&2
-            git merge --abort 2>/dev/null || true
-            exit 1
-        fi
-        # Only htaccess conflicted; finish the merge that git paused
-        git commit --no-edit || exit 1
     fi
 else
     # NON-DEV: origin wins for everything tracked. The diff above is the record of
     # what gets discarded. `reset --hard` throws away local changes to TRACKED files
     # but never removes untracked files, so anything not in git is kept.
+
+    # Untracked (or ignored) files that origin now tracks WOULD be overwritten by the
+    # checkout/reset, and the diff above can't contain them, so archive them first.
+    clobberList=$(mktemp)
+    comm -z -12 \
+        <(git ls-files -z --others | LC_ALL=C sort -z) \
+        <(git ls-tree -r -z --name-only "origin/$branch_name" | LC_ALL=C sort -z) >"$clobberList"
+    if [ -s "$clobberList" ]; then
+        clobberArchive="$DIFFS_DIR/pre-upgrade-${TIMESTAMP}-untracked.tar.gz"
+        tar -czf "$clobberArchive" --null -T "$clobberList"
+        warn "these untracked files will be replaced by the versions in git; originals saved to $clobberArchive:"
+        tr '\0' '\n' <"$clobberList" | sed 's/^/   /'
+        DIFF_SAVED="$DIFF_SAVED (+ $clobberArchive)"
+    fi
+    rm -f "$clobberList"
+
     echo "Non-dev: hard-resetting to origin/$branch_name (untracked files kept)."
-    git checkout -f "$branch_name" || exit 1
-    git reset --hard "origin/$branch_name" || exit 1
+    git checkout -f "$branch_name" || die "could not switch to branch '$branch_name'."
+
+    # Commits made on the server and never pushed would be lost by the reset: keep them
+    # on a backup branch.
+    aheadCount=$(git rev-list --count "origin/$branch_name..HEAD")
+    if [ "$aheadCount" -gt 0 ]; then
+        backupBranch="release-backup/$(date +%Y%m%d-%H%M%S)"
+        git branch "$backupBranch" HEAD
+        warn "$aheadCount local commit(s) on '$branch_name' are not on origin; kept on branch '$backupBranch'."
+    fi
+
+    git reset --hard "origin/$branch_name" || die "git reset to origin/$branch_name failed."
 fi
 
 # Composer. Dev updates by default. Non-dev installs (use -u to update instead)
 # and honours -d to include dev packages.
+step "Composer"
 if [ "$SS_ENVIRONMENT_TYPE" == "dev" ]; then
-    composer update --prefer-source
+    retry_once composer update --prefer-source
+    composer dumpautoload -o
 else
     composerArgs=(--prefer-dist)
     composerArgs+=(--optimize-autoloader)
@@ -367,50 +761,60 @@ else
 
     [ "$includeDevPackages" = true ] || composerArgs+=(--no-dev)
     if [ "$composerUpdate" = true ]; then
-        composer update "${composerArgs[@]}"
+        retry_once composer update "${composerArgs[@]}"
     else
-        composer install "${composerArgs[@]}"
+        retry_once composer install "${composerArgs[@]}"
     fi
 fi
-composer dumpautoload -o
 composer vendor-expose
 
 # Set permissions if needed
-if $setPermissions; then
-    if [ -n "$RUN_AS" ]; then
-        $RUN_AS mkdir -p public/assets .graphql-generated public/_graphql
-        # try again - just in case...
-        $SUDO mkdir -p public/assets .graphql-generated public/_graphql
-        $SUDO chown -R $wwwDataUser public/assets .graphql-generated public/_graphql
+if [ "$setPermissions" = true ]; then
+    step "Permissions"
+    permDirs=(public/assets .graphql-generated public/_graphql)
+    if [ "${#RUN_AS[@]}" -gt 0 ]; then
+        # Try as the web user first; if it can't write here, create them with sudo
+        "${RUN_AS[@]}" mkdir -p "${permDirs[@]}" 2>/dev/null || $SUDO mkdir -p "${permDirs[@]}"
+        $SUDO chown -R "$wwwDataUser" "${permDirs[@]}"
     else
-        mkdir -p public/assets .graphql-generated public/_graphql
+        mkdir -p "${permDirs[@]}"
     fi
 fi
 
-# Run SilverStripe dev/build
-if [ -n "$RUN_AS" ]; then
-    $RUN_AS vendor/bin/sake dev/build flush=all
-else
-    vendor/bin/sake dev/build flush=all
+# Cache: when dev/build runs as the web server user, clear the cache first so the
+# build leaves a warm cache behind. Otherwise dev/build runs as someone else (often
+# root), so clear afterwards and let the web server rebuild its own cache.
+if [ "$runAsWebUser" = true ]; then
+    step "Clearing cache"
+    clear_temp_path
 fi
 
-# Ping release URL if set
-[ -n "$FIA_RELEASE_PING_URL" ] && wget -S -qO- "${FIA_RELEASE_PING_URL}/$(git rev-parse HEAD)"
+# Run SilverStripe dev/build (safe to repeat, so retried once)
+step "dev/build"
+retry_once "${RUN_AS[@]}" vendor/bin/sake dev/build flush=all
 
 # Finalize release
 if [ -d "./vendor/firesphere/cspheaders" ]; then
-    if [ -n "$RUN_AS" ]; then
-        $RUN_AS vendor/bin/sake dev/tasks/Firesphere-CSPHeaders-Tasks-SRIRefreshTask
-    else
-        vendor/bin/sake dev/tasks/Firesphere-CSPHeaders-Tasks-SRIRefreshTask
-    fi
+    step "SRI refresh"
+    retry_once "${RUN_AS[@]}" vendor/bin/sake dev/tasks/Firesphere-CSPHeaders-Tasks-SRIRefreshTask
 fi
 
-composer vendor-expose
-
-[ -d "$TEMP_PATH" ] && $SUDO rm -rf "${TEMP_PATH:?}"/*
-[ -d public/.cache ] && $SUDO rm -rf public/.cache/*
+step "Clearing cache"
+if [ "$runAsWebUser" != true ]; then
+    clear_temp_path
+fi
+if [ -d public/.cache ]; then
+    $SUDO rm -rf public/.cache/*
+fi
 
 recordcommit "Finished release of $branch_name"
+rm -f .release-failed
 
-rm -f release-running
+# Ping release URL if set. A failed ping is reported but doesn't fail the release.
+if [ -n "${FIA_RELEASE_PING_URL:-}" ]; then
+    wget -S -qO- --timeout=30 --tries=2 "${FIA_RELEASE_PING_URL}/$(git rev-parse HEAD)" ||
+        warn "release ping to $FIA_RELEASE_PING_URL failed."
+fi
+
+echo
+echo "${GREEN}Release of $branch_name complete ($(git rev-parse --short HEAD)).${RESET}"
