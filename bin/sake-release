@@ -361,6 +361,10 @@ if [ "$SS_ENVIRONMENT_TYPE" == "dev" ]; then
     composer update --prefer-source
 else
     composerArgs=(--prefer-dist)
+    composerArgs+=(--optimize-autoloader)
+    composerArgs+=(--no-interaction)
+    composerArgs+=(--no-progress)
+
     [ "$includeDevPackages" = true ] || composerArgs+=(--no-dev)
     if [ "$composerUpdate" = true ]; then
         composer update "${composerArgs[@]}"
