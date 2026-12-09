@@ -17,7 +17,7 @@ What it does:
 
 .env variables used:
     SS_ENVIRONMENT_TYPE
-    TEMP_PATH (optional, cache folder to clear; must be a *cache* folder)
+    TEMP_PATH (optional, cache folder to clear; name must contain "cache" or be "tmp". A _manifest_exclude file is kept in it)
 
     FIA_RELEASE_PING_URL (optional, url to ping after a successful release)
     SS_RELEASE_BRANCH (optional)
@@ -353,17 +353,22 @@ recordcommit() {
 }
 
 # Clear TEMP_PATH, but only if it really is a cache folder: its name must contain
-# "cache" and it must not be the project root or a parent of it.
+# "cache" (or be "tmp", our usual /container/application/tmp) and it must not be
+# the project root or a parent of it. Afterwards, make sure _manifest_exclude is
+# there, so Silverstripe never scans the cache folder for classes.
 clear_temp_path() {
     [ -n "${TEMP_PATH:-}" ] && [ -d "$TEMP_PATH" ] || return 0
     local real projectRoot
     real=$(realpath "$TEMP_PATH")
     projectRoot=$(realpath .)
-    if [[ $(basename "$real") == *cache* ]] && [[ $projectRoot != "$real" && $projectRoot != "$real"/* ]]; then
+    local name
+    name=$(basename "$real")
+    if [[ $name == *cache* || $name == tmp ]] && [[ $projectRoot != "$real" && $projectRoot != "$real"/* ]]; then
         echo "Clearing cache: $real"
         $SUDO rm -rf "${real:?}"/*
+        $SUDO touch "$real/_manifest_exclude"
     else
-        warn "TEMP_PATH '$TEMP_PATH' does not look like a cache folder - not clearing it."
+        warn "TEMP_PATH '$TEMP_PATH' does not look like a cache folder (name must contain 'cache' or be 'tmp') - not clearing it."
     fi
 }
 
