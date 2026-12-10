@@ -819,7 +819,7 @@ rm -f .release-failed
 if [ -n "${FIA_RELEASE_PING_URL:-}" ]; then
     # Quiet on purpose (no -S): response headers and bodies of a failing ping are noise.
     pingStatus=0
-    wget -qO /dev/null --timeout=30 --tries=2 "${FIA_RELEASE_PING_URL}/$(git rev-parse HEAD)" || pingStatus=$?
+    wget -qO /dev/null --timeout=30 --tries=2 "${FIA_RELEASE_PING_URL%/}/$(git rev-parse HEAD)" || pingStatus=$?
     if [ "$pingStatus" -ne 0 ]; then
         warn "release ping to $FIA_RELEASE_PING_URL failed (wget exit code $pingStatus). The release itself is fine."
     fi
