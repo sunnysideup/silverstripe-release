@@ -12,10 +12,8 @@ Usage:
 What it does:
     Runs a git pull, composer update, db:build and optionally backups the site.
     You can also import an sspak file, set permissions, update composer, include dev packages and run as a different user.
-    If installed, it will also run the CSP headers SRI refresh task.
-    Silverstripe 6+: vendor/bin/sake db:build --flush, vendor/bin/sake tasks:srirefresh
-    Silverstripe 5:  vendor/bin/sake dev/build flush=all, vendor/bin/sake dev/tasks/Firesphere-CSPHeaders-Tasks-SRIRefreshTask
-    (detected automatically from what vendor/bin/sake supports)
+    Runs vendor/bin/sake db:build --flush and, if firesphere/cspheaders is installed,
+    vendor/bin/sake tasks:srirefresh (Silverstripe 6+).
     Must be run from the project root (the folder with composer.json and .env).
 
 .env variables used:
@@ -25,6 +23,7 @@ What it does:
     FIA_RELEASE_PING_URL (optional, url to ping after a successful release)
     SS_RELEASE_BRANCH (optional)
     SS_RELEASE_LOCK_TIMEOUT (optional, seconds to wait for another running release, default 900)
+    SS_RELEASE_MIN_FREE_MB (optional, free disk space needed to start a release, default 1024)
     SS_RELEASE_FAIL_EMAIL (optional, address(es) to email when a release fails, comma separated)
     SS_RELEASE_FAIL_SMTP (optional, SMTP server for that email, e.g. smtp://user:pass@smtp.example.com:587;
                           default: the site's own MAILER_DSN. Needs only curl, no mail packages)
@@ -63,6 +62,12 @@ When a release fails:
     until a release succeeds.
     Exit code 1: failed, site unchanged or rolled back.
     Exit code 2: failed AND the rollback failed - the site may be broken.
+    Exit code 3: failed and rolled back, but db:build of the failed version had
+                 changed data the old code depends on (a table renamed to
+                 _obsolete_*, or ClassName values remapped); the report says
+                 what and how to fix it.
+    Removed \$db fields are safe: db:build leaves the column and its data alone.
+    Tip: always use -a on live, so there is a database backup to fall back on.
 
 Examples:
    # Backup & release
@@ -92,6 +97,8 @@ branch_name=""
 PREV_COMMIT=""
 PREV_BRANCH=""
 codeChanged=false        # becomes true just before the code is updated; failures after that roll back
+newBuildStarted=false    # becomes true when db:build of the NEW code starts
+BUILD_OUT=""             # copy of that db:build's output
 BACKUP_FILE=""
 backupMade=false
 DIFF_SAVED="none"
@@ -205,38 +212,38 @@ send_smtp_mail() {
             --mail-from "$from" "${rcpt[@]}" --upload-file - "$url"
 }
 
-# Silverstripe 6+ sake is a console app (db:build, tasks:<name>); Silverstripe 5
-# and older take URL-style commands (dev/build, dev/tasks/<class>). Checked every
-# time, because a release or a rollback can cross a 5 -> 6 upgrade.
-sake_is_console() {
-    # The class file is there from Silverstripe 6.0 on; no PHP needed to check it,
-    # so it still works when the new code is too broken for sake to start
-    [ -f vendor/silverstripe/framework/src/Cli/Sake.php ] && return 0
-    "${RUN_AS[@]}" vendor/bin/sake list --raw 2>/dev/null | grep -q '^db:build[[:space:]]'
+# db:build for the new code. Its output is also kept in BUILD_OUT, so that a failure
+# report can list data it changed that the old code depends on (see obsolete_report).
+new_db_build() {
+    [ -n "$BUILD_OUT" ] || BUILD_OUT=$(mktemp)
+    "${RUN_AS[@]}" vendor/bin/sake db:build --flush 2>&1 | tee -a "$BUILD_OUT"
+    return "${PIPESTATUS[0]}"
 }
 
-sake_db_build() {
-    if sake_is_console; then
-        SAKE_CMD="vendor/bin/sake db:build --flush"
-        echo "Running: $SAKE_CMD"
-        "${RUN_AS[@]}" vendor/bin/sake db:build --flush
-    else
-        SAKE_CMD="vendor/bin/sake dev/build flush=all"
-        echo "Running: $SAKE_CMD"
-        "${RUN_AS[@]}" vendor/bin/sake dev/build flush=all
-    fi
+# What db:build (Silverstripe 6) does when code changes, checked in the framework:
+#  - $db field removed: nothing. The column and its data stay; a rollback just works.
+#  - DataObject class removed: nothing. Its table stays as it is.
+#  - Class still there but with no fields of its own any more: its table is renamed
+#    to _obsolete_<Table>. db:build of the old code (the rollback) does NOT rename it
+#    back but creates a new EMPTY table, so the old site shows that data as empty.
+#  - (Modules may also rename fields to _obsolete_<Field>; handled the same way.)
+# Prints one SQL fix per rename, or nothing.
+obsolete_report() {
+    [ "$newBuildStarted" = true ] && [ -s "$BUILD_OUT" ] || return 0
+    sed 's/\x1b\[[0-9;]*m//g' "$BUILD_OUT" | sed -n \
+        -e 's/.*Field \([^ .]*\)\.\([^ :]*\): renamed to [^ .]*\.\(_obsolete_[^ ]*\).*/ALTER TABLE `\1` DROP COLUMN `\2`; ALTER TABLE `\1` RENAME COLUMN `\3` TO `\2`;/p' \
+        -e 's/.*Table \([^ :]*\): renamed to \(_obsolete_[^ ]*\).*/DROP TABLE `\1`; RENAME TABLE `\2` TO `\1`;/p' \
+        | tr -d '\r' | sort -u
 }
 
-sake_sri_refresh() {
-    if sake_is_console; then
-        SAKE_CMD="vendor/bin/sake tasks:srirefresh"
-        echo "Running: $SAKE_CMD"
-        "${RUN_AS[@]}" vendor/bin/sake tasks:srirefresh
-    else
-        SAKE_CMD="vendor/bin/sake dev/tasks/Firesphere-CSPHeaders-Tasks-SRIRefreshTask"
-        echo "Running: $SAKE_CMD"
-        "${RUN_AS[@]}" vendor/bin/sake dev/tasks/Firesphere-CSPHeaders-Tasks-SRIRefreshTask
-    fi
+# db:build also rewrites ClassName values listed in the classname_value_remapping
+# config (used when a class is renamed). The old code doesn't know the new names,
+# so those records show up as the wrong type until the values are mapped back.
+# Prints the db:build messages about it, or nothing.
+classname_report() {
+    [ "$newBuildStarted" = true ] && [ -s "$BUILD_OUT" ] || return 0
+    sed 's/\x1b\[[0-9;]*m//g' "$BUILD_OUT" | grep -o 'Correcting obsolete .* values for [0-9]* outdated types' |
+        tr -d '\r' | sort -u || true
 }
 
 # Run a rollback step; if it fails, wait and try once more. Never calls fail().
@@ -285,12 +292,12 @@ rollback() {
         fi
     fi
 
-    rollback_try composer install "${args[@]}" || return 1
+    rollback_try timeout "$COMPOSER_TIMEOUT" composer install "${args[@]}" || return 1
     composer vendor-expose || return 1
     [ "$runAsWebUser" = true ] && clear_temp_path
-    rollback_try sake_db_build || return 1
+    rollback_try "${RUN_AS[@]}" vendor/bin/sake db:build --flush || return 1
     if [ -d "./vendor/firesphere/cspheaders" ]; then
-        rollback_try sake_sri_refresh ||
+        rollback_try "${RUN_AS[@]}" vendor/bin/sake tasks:srirefresh ||
             warn "SRI refresh failed during rollback (the site itself is back)"
     fi
     [ "$runAsWebUser" != true ] && clear_temp_path
@@ -305,6 +312,8 @@ rollback() {
 # make a lot of noise about it. Exit codes:
 #   1 = failed; the site is unchanged or was rolled back successfully
 #   2 = failed AND the rollback failed: the site may be broken, act now
+#   3 = failed and rolled back, BUT the new code's db:build changed data the old
+#       code depends on (_obsolete_ table, remapped ClassName values); act now
 fail() {
     local reason=$1
     # Inside a subshell or $(...): report and leave; the main script then fails in turn
@@ -319,11 +328,17 @@ fail() {
         echo "${RED}Error: $reason${RESET}" >&2
         exit 1
     fi
+    # Never roll back a release that already finished (belt and braces: the ERR trap
+    # is off by then anyway)
+    if [ "${releaseDone:-false}" = true ]; then
+        warn "after the release finished: $reason (the release itself is fine)"
+        exit 0
+    fi
     # A half-finished rollback is worse than a slow one: don't let CTRL+C stop it
     trap '' INT TERM
 
     local action="RELEASE" host now currentCommit backupInfo body subject lastOutput=""
-    local outcome exitCode=1 failedCommit
+    local outcome exitCode=1 failedCommit obsoleteSql="" classNotes=""
     [ "${backupOnly:-false}" = true ] && action="BACKUP"
     host=$(hostname -f 2>/dev/null || hostname)
     now=$(date '+%Y-%m-%d %H:%M:%S')
@@ -347,9 +362,19 @@ fail() {
         exitCode=2
     fi
     currentCommit=$(git rev-parse HEAD 2>/dev/null || echo unknown)
+    # Only meaningful once the old code is back (and its db:build has run)
+    if [ "$exitCode" -eq 1 ] && [ "$codeChanged" = true ]; then
+        obsoleteSql=$(obsolete_report)
+        classNotes=$(classname_report)
+    fi
+    if [ -n "$obsoleteSql$classNotes" ]; then
+        exitCode=3
+        outcome="$outcome - BUT SOME DATA NEEDS FIXING, see 'Database' below"
+    fi
 
     subject="$action FAILED: ${branch_name:-?} on $host:$PWD"
     [ "$exitCode" -eq 2 ] && subject="URGENT - $subject - ROLLBACK FAILED"
+    [ "$exitCode" -eq 3 ] && subject="URGENT - $subject - rolled back, DATA NEEDS FIXING"
     [ "$exitCode" -eq 1 ] && [ "$codeChanged" = true ] && subject="$subject (rolled back)"
     body="Time:        $now
 Site:        $host:$PWD
@@ -363,6 +388,25 @@ Code now:    $currentCommit
 DB backup:   $backupInfo
 Local diff:  $DIFF_SAVED
 Full output: ${RUN_LOG:-n/a}"
+    if [ -n "$obsoleteSql" ]; then
+        body="$body
+
+Database:    db:build of the failed version renamed these tables to _obsolete_*.
+             The old code now sees them as EMPTY (the data is not lost). Check,
+             then run this SQL to move the data back:
+$(printf '%s\n' "$obsoleteSql" | sed 's/^/               /')
+             (or restore the DB backup above, if one was taken)"
+    fi
+    if [ -n "$classNotes" ]; then
+        body="$body
+
+Database:    db:build of the failed version remapped ClassName values
+             (classname_value_remapping, i.e. a class was renamed):
+$(printf '%s\n' "$classNotes" | sed 's/^/               /')
+             The old code doesn't know the new class names, so those records
+             show as the wrong type. Restore the DB backup above, or map the new
+             names back to the old ones with SQL (UPDATE ... SET ClassName = ...)."
+    fi
 
     printf '%s\n' "$body" >.release-failed 2>/dev/null || true
     printf '=== %s FAILED ===\n%s\n' "$action" "$body" >>release.log 2>/dev/null || true
@@ -378,6 +422,7 @@ Full output: ${RUN_LOG:-n/a}"
         echo "#"
         echo "#   !!!  $action FAILED  !!!"
         [ "$exitCode" -eq 2 ] && echo "#   !!!  ROLLBACK FAILED TOO - THE SITE MAY BE BROKEN  !!!"
+        [ "$exitCode" -eq 3 ] && echo "#   !!!  ROLLED BACK, BUT SOME DATA NEEDS FIXING (see Database)  !!!"
         echo "#"
         echo "################################################################${RESET}"
         echo "$body"
@@ -386,8 +431,11 @@ Full output: ${RUN_LOG:-n/a}"
             echo "To put the previous code back by hand:"
             echo "   git checkout -f ${PREV_BRANCH:-$PREV_COMMIT} && git reset --hard $PREV_COMMIT"
             echo "   composer install --no-dev --optimize-autoloader"
-            echo "   vendor/bin/sake db:build --flush     (Silverstripe 5: vendor/bin/sake dev/build flush=all)"
+            echo "   vendor/bin/sake db:build --flush"
             echo "   (the database is not rolled back; the DB backup above can restore it)"
+        elif [ "$exitCode" -eq 3 ]; then
+            echo "The previous version is live again, but see 'Database' above: fix that"
+            echo "data (after checking it) so the old site shows it correctly again."
         elif [ "$codeChanged" = true ]; then
             echo "The previous version is live again. The database was not rolled back:"
             echo "anything db:build added for the new version is still there (harmless)."
@@ -407,16 +455,13 @@ die() {
 
 # Run a command; if it fails, wait and try exactly once more. Only used for steps
 # that are safe to repeat (fetching, composer, db:build).
-SAKE_CMD=""
 retry_once() {
     if "$@"; then
         return 0
     fi
-    local what="$*"
-    [[ $1 == sake_* ]] && what=$SAKE_CMD # name the real command, not our wrapper
-    warn "'$what' failed - retrying once in 15 seconds..."
+    warn "'$*' failed - retrying once in 15 seconds..."
     sleep 15
-    "$@" || fail "'$what' failed twice"
+    "$@" || fail "'$*' failed twice"
 }
 
 # Fails unless option $1 was given a value ($2) that isn't another option
@@ -428,7 +473,7 @@ need_value() {
 
 # Read only the keys we need from .env. Values are taken literally (never executed
 # or expanded), so passwords with $ or spaces elsewhere in .env can't break this.
-ENV_KEYS="SS_ENVIRONMENT_TYPE SS_RELEASE_BRANCH SS_RELEASE_LOCK_TIMEOUT SS_RELEASE_FAIL_EMAIL SS_RELEASE_FAIL_EMAIL_FROM SS_RELEASE_FAIL_SMTP MAILER_DSN SS_SEND_ALL_EMAILS_FROM SS_RELEASE_FAIL_WEBHOOK FIA_RELEASE_PING_URL TEMP_PATH SS_IMPORT_SSPAK_EVERY_TIME"
+ENV_KEYS="SS_ENVIRONMENT_TYPE SS_RELEASE_BRANCH SS_RELEASE_LOCK_TIMEOUT SS_RELEASE_MIN_FREE_MB SS_RELEASE_FAIL_EMAIL SS_RELEASE_FAIL_EMAIL_FROM SS_RELEASE_FAIL_SMTP MAILER_DSN SS_SEND_ALL_EMAILS_FROM SS_RELEASE_FAIL_WEBHOOK FIA_RELEASE_PING_URL TEMP_PATH SS_IMPORT_SSPAK_EVERY_TIME"
 load_env() {
     local line key value
     while IFS= read -r line || [ -n "$line" ]; do
@@ -659,7 +704,22 @@ trap 'fail "terminated (SIGTERM)"' TERM
 # finish (output still goes to _release_logs/, failures are still emailed/posted).
 trap '' HUP
 # Remove temporary files however we exit
-trap 'rm -f "${DIFF_TMP:-}" "${ROLLBACK_PATCH:-}"; rm -rf "${ACCESS_TMP:-}"' EXIT
+# Clean up however we exit. The ERR trap goes first, so that nothing in here can
+# ever be mistaken for a failed release (and roll back one that worked).
+cleanup() {
+    trap - ERR
+    rm -f "${DIFF_TMP:-}" "${ROLLBACK_PATCH:-}" "${BUILD_OUT:-}"
+    rm -rf "${ACCESS_TMP:-}"
+    if [ -n "${SUDO_KEEPALIVE:-}" ]; then
+        pkill -P "$SUDO_KEEPALIVE" 2>/dev/null
+        kill "$SUDO_KEEPALIVE" 2>/dev/null
+    fi
+    return 0
+}
+trap cleanup EXIT
+
+NET_TIMEOUT=300       # git fetch: 5 minutes
+COMPOSER_TIMEOUT=1800 # composer install/update: 30 minutes
 
 # ---------------------------------------------------------------------------
 # Never wait for someone to type something. A release must either work or fail
@@ -682,6 +742,11 @@ export GIT_SSH_COMMAND
 
 SUDO=""
 command -v sudo &>/dev/null && SUDO="sudo"
+
+# Help works from anywhere
+for arg in "$@"; do
+    [[ $arg == -h || $arg == --help ]] && display_help
+done
 
 # Every path below is relative, so make sure we are in the project root
 if [ ! -f ./.env ]; then
@@ -822,6 +887,18 @@ fi
 # Marker file used by older versions of this script
 rm -f release-running
 
+# If this release will need sudo, ask for its password now (before anything changes)
+# and keep it fresh, so sudo can never stop a release halfway to ask for it.
+if [ -n "$SUDO" ] && [ "$(id -u)" != 0 ]; then
+    sudo -v || die "sudo is needed (cache clearing / permissions) but could not be authorised"
+    # (closes the lock fd and stops by itself if this script is killed outright)
+    (
+        exec 9>&-
+        while sleep 50 && kill -0 "$$" 2>/dev/null; do sudo -n true 2>/dev/null || exit; done
+    ) &
+    SUDO_KEEPALIVE=$!
+fi
+
 # Nothing in a release reads the keyboard from here on (CTRL+C still works, and
 # sudo still asks for its password on the terminal if it needs one).
 exec </dev/null
@@ -895,14 +972,30 @@ fi
 # Fetch and check access first: up to here nothing on the site has changed, so a
 # missing deploy key or expired token stops the release with the site untouched.
 if [ "$backupOnly" != true ]; then
+    step "Pre-flight checks"
+    for tool in git composer php timeout flock; do
+        command -v "$tool" &>/dev/null || die "'$tool' is not installed or not in PATH"
+    done
+    # A full disk half way through composer is one of the few things a rollback
+    # can't fix (it needs disk space too), so insist on some headroom.
+    MIN_FREE_MB=${SS_RELEASE_MIN_FREE_MB:-1024}
+    [[ $MIN_FREE_MB =~ ^[0-9]+$ ]] || die "SS_RELEASE_MIN_FREE_MB must be a number of megabytes"
+    freeMb=$(df -Pm . | awk 'NR == 2 { print $4 }')
+    [ "${freeMb:-0}" -ge "$MIN_FREE_MB" ] ||
+        die "only ${freeMb:-?} MB free on this disk; at least $MIN_FREE_MB MB is needed (SS_RELEASE_MIN_FREE_MB)"
+    echo "Tools OK, ${freeMb} MB free."
+    if [ "$SS_ENVIRONMENT_TYPE" = live ] && [ "$backup" != true ] && [ "$import" != true ]; then
+        warn "no database backup this run (use -a). If this release fails after db:build, there is no backup to restore from."
+    fi
+
     step "Fetching code"
     # Ensure branch exists
     if ! git show-ref --verify --quiet "refs/heads/$branch_name"; then
         echo "Branch '$branch_name' not found. Fetching..."
-        retry_once git fetch --all
+        retry_once timeout "$NET_TIMEOUT" git fetch --all
     else
         echo "Fetching latest changes for '$branch_name'..."
-        retry_once git fetch origin "$branch_name"
+        retry_once timeout "$NET_TIMEOUT" git fetch origin "$branch_name"
     fi
     git rev-parse --verify --quiet "origin/$branch_name" >/dev/null ||
         die "branch '$branch_name' does not exist on origin."
@@ -1072,7 +1165,7 @@ fi
 # and honours -d to include dev packages.
 step "Composer"
 if [ "$SS_ENVIRONMENT_TYPE" == "dev" ]; then
-    retry_once composer update --prefer-source --no-interaction
+    retry_once timeout "$COMPOSER_TIMEOUT" composer update --prefer-source --no-interaction
     composer dumpautoload -o --no-interaction
 else
     composerArgs=(--prefer-dist)
@@ -1082,9 +1175,9 @@ else
 
     [ "$includeDevPackages" = true ] || composerArgs+=(--no-dev)
     if [ "$composerUpdate" = true ]; then
-        retry_once composer update "${composerArgs[@]}"
+        retry_once timeout "$COMPOSER_TIMEOUT" composer update "${composerArgs[@]}"
     else
-        retry_once composer install "${composerArgs[@]}"
+        retry_once timeout "$COMPOSER_TIMEOUT" composer install "${composerArgs[@]}"
     fi
 fi
 composer vendor-expose
@@ -1110,14 +1203,15 @@ if [ "$runAsWebUser" = true ]; then
     clear_temp_path
 fi
 
-# Run Silverstripe db:build / dev/build (safe to repeat, so retried once)
+# Run Silverstripe db:build (safe to repeat, so retried once)
 step "db:build"
-retry_once sake_db_build
+newBuildStarted=true
+retry_once new_db_build
 
 # Finalize release
 if [ -d "./vendor/firesphere/cspheaders" ]; then
     step "SRI refresh"
-    retry_once sake_sri_refresh
+    retry_once "${RUN_AS[@]}" vendor/bin/sake tasks:srirefresh
 fi
 
 step "Clearing cache"
@@ -1130,6 +1224,9 @@ fi
 
 recordcommit "Finished release of $branch_name"
 rm -f .release-failed
+# The release is done: from here on nothing may trigger a rollback
+releaseDone=true
+trap - ERR
 
 # Ping release URL if set. A failed ping is reported but doesn't fail the release.
 if [ -n "${FIA_RELEASE_PING_URL:-}" ]; then
