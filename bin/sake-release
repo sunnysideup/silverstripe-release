@@ -10,9 +10,12 @@ Usage:
   vendor/bin/sake-release [options] [branch]
 
 What it does:
-    Runs a git pull, composer update, dev/build and optionally backups the site.
+    Runs a git pull, composer update, db:build and optionally backups the site.
     You can also import an sspak file, set permissions, update composer, include dev packages and run as a different user.
-    If installed, it will also run vendor/bin/sake dev/tasks/Firesphere-CSPHeaders-Tasks-SRIRefreshTask
+    If installed, it will also run the CSP headers SRI refresh task.
+    Silverstripe 6+: vendor/bin/sake db:build --flush, vendor/bin/sake tasks:srirefresh
+    Silverstripe 5:  vendor/bin/sake dev/build flush=all, vendor/bin/sake dev/tasks/Firesphere-CSPHeaders-Tasks-SRIRefreshTask
+    (detected automatically from what vendor/bin/sake supports)
     Must be run from the project root (the folder with composer.json and .env).
 
 .env variables used:
@@ -44,11 +47,22 @@ Options:
 Backups are saved as ./__backups/backup-YYYYMMDD-HHMMSS.sspak and kept for 21 days.
 The full output of every run is saved in ./_release_logs/ (kept for 21 days).
 
+Before anything changes:
+    The script never waits for input (no GitHub token or password prompts). After
+    fetching, it checks that this server can read every private repository in the
+    new composer.json/composer.lock (SSH key or auth.json token). If one can't be
+    read, the release stops right there and the site is not touched.
+
 When a release fails:
-    git fetch, composer and dev/build are retried once automatically. If it still
-    fails, nothing is rolled back: you get a red banner, an email/webhook (if set),
-    a syslog entry and a .release-failed file with the details and the commit the
-    site was on before. The next run shows that file again until a release succeeds.
+    git fetch, composer and db:build are retried once automatically. If it still
+    fails (or you press CTRL+C) after the code was changed, the previous version is
+    released again: previous commit + local changes, composer install, db:build,
+    caches cleared. The database is not restored (the DB backup is listed).
+    You get a red banner, an email/webhook (if set), a syslog entry and a
+    .release-failed file with the details. The next run shows that file again
+    until a release succeeds.
+    Exit code 1: failed, site unchanged or rolled back.
+    Exit code 2: failed AND the rollback failed - the site may be broken.
 
 Examples:
    # Backup & release
@@ -76,6 +90,8 @@ releaseStarted=false     # becomes true once we hold the lock; failures before t
 currentStep="starting"
 branch_name=""
 PREV_COMMIT=""
+PREV_BRANCH=""
+codeChanged=false        # becomes true just before the code is updated; failures after that roll back
 BACKUP_FILE=""
 backupMade=false
 DIFF_SAVED="none"
@@ -189,7 +205,106 @@ send_smtp_mail() {
             --mail-from "$from" "${rcpt[@]}" --upload-file - "$url"
 }
 
-# Stop the release and make a lot of noise about it. Nothing is rolled back.
+# Silverstripe 6+ sake is a console app (db:build, tasks:<name>); Silverstripe 5
+# and older take URL-style commands (dev/build, dev/tasks/<class>). Checked every
+# time, because a release or a rollback can cross a 5 -> 6 upgrade.
+sake_is_console() {
+    # The class file is there from Silverstripe 6.0 on; no PHP needed to check it,
+    # so it still works when the new code is too broken for sake to start
+    [ -f vendor/silverstripe/framework/src/Cli/Sake.php ] && return 0
+    "${RUN_AS[@]}" vendor/bin/sake list --raw 2>/dev/null | grep -q '^db:build[[:space:]]'
+}
+
+sake_db_build() {
+    if sake_is_console; then
+        SAKE_CMD="vendor/bin/sake db:build --flush"
+        echo "Running: $SAKE_CMD"
+        "${RUN_AS[@]}" vendor/bin/sake db:build --flush
+    else
+        SAKE_CMD="vendor/bin/sake dev/build flush=all"
+        echo "Running: $SAKE_CMD"
+        "${RUN_AS[@]}" vendor/bin/sake dev/build flush=all
+    fi
+}
+
+sake_sri_refresh() {
+    if sake_is_console; then
+        SAKE_CMD="vendor/bin/sake tasks:srirefresh"
+        echo "Running: $SAKE_CMD"
+        "${RUN_AS[@]}" vendor/bin/sake tasks:srirefresh
+    else
+        SAKE_CMD="vendor/bin/sake dev/tasks/Firesphere-CSPHeaders-Tasks-SRIRefreshTask"
+        echo "Running: $SAKE_CMD"
+        "${RUN_AS[@]}" vendor/bin/sake dev/tasks/Firesphere-CSPHeaders-Tasks-SRIRefreshTask
+    fi
+}
+
+# Run a rollback step; if it fails, wait and try once more. Never calls fail().
+rollback_try() {
+    "$@" && return 0
+    echo "'$*' failed - retrying once in 15 seconds..." >&2
+    sleep 15
+    "$@"
+}
+
+# Put back the code that was live before this release (PREV_COMMIT) and rebuild
+# vendor/, the database schema and the caches for it, the same way a release does.
+# Runs from fail() with the ERR trap already off, so nothing here can recurse.
+# The database is NOT restored: an import (-i) or new tables/columns added by
+# db:build stay. The DB backup (if one was taken) is in the failure report.
+rollback() {
+    local args=(--optimize-autoloader --no-interaction --no-progress)
+    echo
+    echo "${YELLOW}==> Rolling back to ${PREV_COMMIT:0:12}${PREV_BRANCH:+ on $PREV_BRANCH}${RESET}"
+
+    git merge --abort &>/dev/null || true
+    if [ "$SS_ENVIRONMENT_TYPE" == "dev" ]; then
+        # dev: keep uncommitted local work (--keep refuses rather than overwrite it)
+        if [ -n "$PREV_BRANCH" ]; then
+            git checkout "$PREV_BRANCH" && git reset --keep "$PREV_COMMIT"
+        else
+            git checkout --detach "$PREV_COMMIT"
+        fi || return 1
+        args+=(--prefer-source)
+    else
+        if [ -n "$PREV_BRANCH" ]; then
+            git checkout -f -B "$PREV_BRANCH" "$PREV_COMMIT"
+        else
+            git checkout -f --detach "$PREV_COMMIT"
+        fi || return 1
+        args+=(--prefer-dist)
+        [ "$includeDevPackages" = true ] || args+=(--no-dev)
+        # The release replaced these with the versions in git; put the originals back
+        if [ -n "${clobberArchive:-}" ] && [ -f "$clobberArchive" ]; then
+            tar -xzf "$clobberArchive" || warn "could not restore the untracked files from $clobberArchive"
+        fi
+        # ...and the local (uncommitted) changes the site had before the release
+        if [ -s "${ROLLBACK_PATCH:-}" ]; then
+            git apply --whitespace=nowarn "$ROLLBACK_PATCH" ||
+                warn "could not re-apply the local changes; they are saved in $DIFF_SAVED"
+        fi
+    fi
+
+    rollback_try composer install "${args[@]}" || return 1
+    composer vendor-expose || return 1
+    [ "$runAsWebUser" = true ] && clear_temp_path
+    rollback_try sake_db_build || return 1
+    if [ -d "./vendor/firesphere/cspheaders" ]; then
+        rollback_try sake_sri_refresh ||
+            warn "SRI refresh failed during rollback (the site itself is back)"
+    fi
+    [ "$runAsWebUser" != true ] && clear_temp_path
+    if [ -d public/.cache ]; then
+        $SUDO rm -rf public/.cache/*
+    fi
+    recordcommit "Rolled back to previous version after failed release of $branch_name"
+    return 0
+}
+
+# Stop the release, put the previous version back if anything had changed, and
+# make a lot of noise about it. Exit codes:
+#   1 = failed; the site is unchanged or was rolled back successfully
+#   2 = failed AND the rollback failed: the site may be broken, act now
 fail() {
     local reason=$1
     # Inside a subshell or $(...): report and leave; the main script then fails in turn
@@ -197,33 +312,58 @@ fail() {
         echo "Error: $reason" >&2
         exit 1
     fi
-    trap - ERR INT TERM
+    trap - ERR
     trap '' PIPE # a lost terminal must not stop us from recording the failure
     if [ "$releaseStarted" != true ]; then
+        trap - INT TERM
         echo "${RED}Error: $reason${RESET}" >&2
         exit 1
     fi
+    # A half-finished rollback is worse than a slow one: don't let CTRL+C stop it
+    trap '' INT TERM
 
     local action="RELEASE" host now currentCommit backupInfo body subject lastOutput=""
+    local outcome exitCode=1 failedCommit
     [ "${backupOnly:-false}" = true ] && action="BACKUP"
     host=$(hostname -f 2>/dev/null || hostname)
     now=$(date '+%Y-%m-%d %H:%M:%S')
-    currentCommit=$(git rev-parse HEAD 2>/dev/null || echo unknown)
+    failedCommit=$(git rev-parse HEAD 2>/dev/null || echo unknown)
     backupInfo="none taken this run"
     [ "$backupMade" = true ] && backupInfo=$BACKUP_FILE
+
+    # Record first: these survive even if the rollback, terminal or SSH session dies
+    printf '%s FAILED at step "%s": %s\nRolling back to %s...\n' \
+        "$action" "$currentStep" "$reason" "${PREV_COMMIT:-unknown}" >.release-failed 2>/dev/null || true
+
+    if [ "$codeChanged" != true ]; then
+        outcome="not needed - the site was not changed"
+    elif [ -z "$PREV_COMMIT" ]; then
+        outcome="IMPOSSIBLE - previous commit unknown. THE SITE MAY BE BROKEN."
+        exitCode=2
+    elif rollback; then
+        outcome="DONE - the site is back on ${PREV_COMMIT:0:12}"
+    else
+        outcome="FAILED - THE SITE MAY BE BROKEN. Fix by hand (see below)."
+        exitCode=2
+    fi
+    currentCommit=$(git rev-parse HEAD 2>/dev/null || echo unknown)
+
     subject="$action FAILED: ${branch_name:-?} on $host:$PWD"
+    [ "$exitCode" -eq 2 ] && subject="URGENT - $subject - ROLLBACK FAILED"
+    [ "$exitCode" -eq 1 ] && [ "$codeChanged" = true ] && subject="$subject (rolled back)"
     body="Time:        $now
 Site:        $host:$PWD
 Branch:      ${branch_name:-?}
 Failed step: $currentStep
 Error:       $reason
+Rollback:    $outcome
 Code before: ${PREV_COMMIT:-unknown}
+Failed code: $failedCommit
 Code now:    $currentCommit
 DB backup:   $backupInfo
 Local diff:  $DIFF_SAVED
 Full output: ${RUN_LOG:-n/a}"
 
-    # Record first: these survive even if the terminal or SSH session is gone
     printf '%s\n' "$body" >.release-failed 2>/dev/null || true
     printf '=== %s FAILED ===\n%s\n' "$action" "$body" >>release.log 2>/dev/null || true
     if [ -n "$RUN_LOG" ] && [ -f "$RUN_LOG" ]; then
@@ -237,20 +377,28 @@ Full output: ${RUN_LOG:-n/a}"
         echo "${RED}################################################################"
         echo "#"
         echo "#   !!!  $action FAILED  !!!"
+        [ "$exitCode" -eq 2 ] && echo "#   !!!  ROLLBACK FAILED TOO - THE SITE MAY BE BROKEN  !!!"
         echo "#"
         echo "################################################################${RESET}"
         echo "$body"
         echo
-        echo "Nothing has been rolled back. Fix the problem and run the release again."
-        if [ -n "$PREV_COMMIT" ] && [ "$PREV_COMMIT" != "$currentCommit" ]; then
+        if [ "$exitCode" -eq 2 ]; then
             echo "To put the previous code back by hand:"
-            echo "   git reset --hard $PREV_COMMIT"
-            echo "   composer install --no-dev --optimize-autoloader && vendor/bin/sake dev/build flush=all"
-            echo "   (dev/build may already have changed the database; the DB backup above can restore it)"
+            echo "   git checkout -f ${PREV_BRANCH:-$PREV_COMMIT} && git reset --hard $PREV_COMMIT"
+            echo "   composer install --no-dev --optimize-autoloader"
+            echo "   vendor/bin/sake db:build --flush     (Silverstripe 5: vendor/bin/sake dev/build flush=all)"
+            echo "   (the database is not rolled back; the DB backup above can restore it)"
+        elif [ "$codeChanged" = true ]; then
+            echo "The previous version is live again. The database was not rolled back:"
+            echo "anything db:build added for the new version is still there (harmless)."
+            echo "Fix the problem and run the release again."
+        else
+            echo "Nothing on the site was changed. Fix the problem and run the release again."
         fi
         echo "${RED}################################################################${RESET}"
+        echo "Error: $action failed at step '$currentStep': $reason - rollback: $outcome"
     } >&2
-    exit 1
+    exit "$exitCode"
 }
 
 die() {
@@ -258,14 +406,17 @@ die() {
 }
 
 # Run a command; if it fails, wait and try exactly once more. Only used for steps
-# that are safe to repeat (fetching, composer, dev/build).
+# that are safe to repeat (fetching, composer, db:build).
+SAKE_CMD=""
 retry_once() {
     if "$@"; then
         return 0
     fi
-    warn "'$*' failed - retrying once in 15 seconds..."
+    local what="$*"
+    [[ $1 == sake_* ]] && what=$SAKE_CMD # name the real command, not our wrapper
+    warn "'$what' failed - retrying once in 15 seconds..."
     sleep 15
-    "$@" || fail "'$*' failed twice"
+    "$@" || fail "'$what' failed twice"
 }
 
 # Fails unless option $1 was given a value ($2) that isn't another option
@@ -372,6 +523,134 @@ clear_temp_path() {
     fi
 }
 
+# ---------------------------------------------------------------------------
+# Access check: before anything on the site changes, make sure every private git
+# repository Composer will need can be read without anyone typing anything.
+# ---------------------------------------------------------------------------
+
+# Print the git repositories a composer.json / composer.lock pair depends on that
+# may need a login: every vcs/git/github/gitlab/bitbucket entry in "repositories",
+# plus every package in the lock file whose source is an SSH URL.
+list_private_repos() {
+    php -d display_errors=stderr -- "$1" "$2" <<'PHP'
+<?php
+$urls = [];
+$json = json_decode((string) @file_get_contents($argv[1]), true) ?: [];
+foreach (($json['repositories'] ?? []) as $repo) {
+    if (is_array($repo) && !empty($repo['url'])
+        && in_array($repo['type'] ?? '', ['vcs', 'git', 'github', 'gitlab', 'bitbucket'], true)) {
+        $urls[] = $repo['url'];
+    }
+}
+$lock = json_decode((string) @file_get_contents($argv[2]), true) ?: [];
+foreach (array_merge($lock['packages'] ?? [], $lock['packages-dev'] ?? []) as $package) {
+    $url = $package['source']['url'] ?? '';
+    if (preg_match('#^(git@|ssh://)#', $url)) {
+        $urls[] = $url;
+    }
+}
+foreach (array_unique($urls) as $url) {
+    echo $url, "\n";
+}
+PHP
+}
+
+# Print the GitHub token Composer would use (COMPOSER_AUTH, ./auth.json, or the
+# global auth.json), or nothing. Never echoed to the screen or log by callers.
+github_token() {
+    local home
+    home=$(composer config --global home 2>/dev/null) || home=""
+    COMPOSER_HOME_DIR=$home php -d display_errors=stderr <<'PHP' || true
+<?php
+$sources = [
+    getenv('COMPOSER_AUTH') ?: '',
+    (string) @file_get_contents('auth.json'),
+    (string) @file_get_contents(rtrim((string) getenv('COMPOSER_HOME_DIR'), '/') . '/auth.json'),
+];
+foreach ($sources as $source) {
+    $auth = json_decode($source, true);
+    if (!empty($auth['github-oauth']['github.com'])) {
+        echo $auth['github-oauth']['github.com'];
+        break;
+    }
+}
+PHP
+}
+
+# Succeeds if this server can read the repository at $1 the same ways Composer
+# would: with git (SSH key or public HTTPS) or, for GitHub, with an API token.
+# On failure, ACCESS_ERROR holds git's error message.
+ACCESS_ERROR=""
+can_read_repo() {
+    local url=$1 slug token
+    if ACCESS_ERROR=$(timeout 60 git ls-remote "$url" HEAD 2>&1 >/dev/null); then
+        return 0
+    fi
+    [ -n "$ACCESS_ERROR" ] || ACCESS_ERROR="git ls-remote gave up after 60 seconds"
+    if [[ $url =~ github\.com[:/]([^/]+/[^/]+)$ ]]; then
+        slug=${BASH_REMATCH[1]%.git}
+        # Composer falls back to the SSH key for GitHub repos
+        if [[ $url != git@* ]] && timeout 60 git ls-remote "git@github.com:$slug.git" HEAD &>/dev/null; then
+            return 0
+        fi
+        # ...and to a token from auth.json (passed to curl in a config "file", so it
+        # never shows up in `ps` or the log)
+        token=$(github_token)
+        if [ -n "$token" ] && curl -fsS -m 20 -o /dev/null \
+            --config <(printf 'header = "Authorization: Bearer %s"\n' "$token") \
+            "https://api.github.com/repos/$slug" 2>/dev/null; then
+            return 0
+        fi
+    fi
+    return 1
+}
+
+# Check every private repository needed by the branch being released (its
+# composer.json/composer.lock as they are on origin, not the old ones on disk).
+check_repo_access() {
+    local branch=$1 url repos failed=() count=0
+    ACCESS_TMP=$(mktemp -d)
+    git show "origin/$branch:composer.json" >"$ACCESS_TMP/composer.json" 2>/dev/null ||
+        cp ./composer.json "$ACCESS_TMP/composer.json"
+    git show "origin/$branch:composer.lock" >"$ACCESS_TMP/composer.lock" 2>/dev/null ||
+        cp ./composer.lock "$ACCESS_TMP/composer.lock" 2>/dev/null || true
+    repos=$(list_private_repos "$ACCESS_TMP/composer.json" "$ACCESS_TMP/composer.lock") ||
+        die "could not read composer.json/composer.lock from origin/$branch"
+
+    while IFS= read -r url; do
+        [ -n "$url" ] || continue
+        count=$((count + 1))
+        if can_read_repo "$url"; then
+            echo "   ok      $url"
+        else
+            echo "${RED}   NO ACCESS $url${RESET}"
+            echo "$ACCESS_ERROR" | sed 's/^/             /'
+            failed+=("$url")
+        fi
+    done <<<"$repos"
+
+    if [ "$count" -eq 0 ]; then
+        echo "No private repositories in composer.json - nothing to check."
+    elif [ "${#failed[@]}" -gt 0 ]; then
+        cat <<EOF
+
+This server ($(id -un)@$(hostname)) cannot read ${#failed[@]} repositor$([ "${#failed[@]}" -eq 1 ] && echo y || echo ies) above,
+so Composer would fail (or ask for a GitHub token). Nothing has been changed.
+Common causes:
+  - GitHub allows a deploy key on ONE repository only. A new private package
+    needs its own key (and a Host alias in ~/.ssh/config), or use a token.
+  - GitHub's host key is not in ~/.ssh/known_hosts yet. Add it with:
+       ssh-keyscan github.com >> ~/.ssh/known_hosts
+  - The key needs a passphrase, or was removed from GitHub / the repo was renamed.
+  - A token in auth.json has expired. Make a fine-grained one with read-only
+    "Contents" access to these repositories, then:
+       composer config --global github-oauth.github.com <token>
+Test by hand with:  ssh -T git@github.com   and   git ls-remote <url>
+EOF
+        die "no access to: ${failed[*]}"
+    fi
+}
+
 # Any unhandled command failure, or the release being interrupted, ends up in fail()
 trap 'fail "command failed on line $LINENO: $BASH_COMMAND"' ERR
 trap 'fail "interrupted (CTRL+C)"' INT
@@ -379,8 +658,27 @@ trap 'fail "terminated (SIGTERM)"' TERM
 # A dropped SSH connection must not leave a half-finished release: ignore it and
 # finish (output still goes to _release_logs/, failures are still emailed/posted).
 trap '' HUP
-# Remove the temporary diff file however we exit
-trap 'rm -f "${DIFF_TMP:-}"' EXIT
+# Remove temporary files however we exit
+trap 'rm -f "${DIFF_TMP:-}" "${ROLLBACK_PATCH:-}"; rm -rf "${ACCESS_TMP:-}"' EXIT
+
+# ---------------------------------------------------------------------------
+# Never wait for someone to type something. A release must either work or fail
+# loudly; it must never sit at a "Token (hidden):" or password prompt.
+# ---------------------------------------------------------------------------
+export COMPOSER_NO_INTERACTION=1 # Composer: never ask for a GitHub token or anything else
+export GIT_TERMINAL_PROMPT=0     # git: never ask for a username/password over HTTPS
+export GCM_INTERACTIVE=never     # Git Credential Manager (if installed): never pop up
+unset SSH_ASKPASS
+# ssh: never ask for a key passphrase or to trust an unknown host. Keep any ssh
+# command the server already uses (env var or git config) and just add BatchMode.
+if [ -n "${GIT_SSH_COMMAND:-}" ]; then
+    GIT_SSH_COMMAND="$GIT_SSH_COMMAND -o BatchMode=yes"
+elif sshCommand=$(git config --get core.sshCommand 2>/dev/null) && [ -n "$sshCommand" ]; then
+    GIT_SSH_COMMAND="$sshCommand -o BatchMode=yes"
+else
+    GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=15"
+fi
+export GIT_SSH_COMMAND
 
 SUDO=""
 command -v sudo &>/dev/null && SUDO="sudo"
@@ -524,6 +822,10 @@ fi
 # Marker file used by older versions of this script
 rm -f release-running
 
+# Nothing in a release reads the keyboard from here on (CTRL+C still works, and
+# sudo still asks for its password on the terminal if it needs one).
+exec </dev/null
+
 # From here on every failure is reported loudly
 releaseStarted=true
 
@@ -547,6 +849,7 @@ if [ -f .release-failed ]; then
 fi
 
 PREV_COMMIT=$(git rev-parse HEAD)
+PREV_BRANCH=$(git symbolic-ref --quiet --short HEAD || true) # empty if detached
 
 # Start release
 touch release.log
@@ -589,6 +892,27 @@ if [ "$import" = true ]; then
     fi
 fi
 
+# Fetch and check access first: up to here nothing on the site has changed, so a
+# missing deploy key or expired token stops the release with the site untouched.
+if [ "$backupOnly" != true ]; then
+    step "Fetching code"
+    # Ensure branch exists
+    if ! git show-ref --verify --quiet "refs/heads/$branch_name"; then
+        echo "Branch '$branch_name' not found. Fetching..."
+        retry_once git fetch --all
+    else
+        echo "Fetching latest changes for '$branch_name'..."
+        retry_once git fetch origin "$branch_name"
+    fi
+    git rev-parse --verify --quiet "origin/$branch_name" >/dev/null ||
+        die "branch '$branch_name' does not exist on origin."
+
+    echo "${SS_ENVIRONMENT_TYPE^^} environment"
+
+    step "Checking access to private repositories"
+    check_repo_access "$branch_name"
+fi
+
 # Optional backup (always taken before an import)
 if [ "$backup" = true ] || [ "$import" = true ]; then
     step "Backup"
@@ -611,7 +935,7 @@ fi
 printf 'Release of %s started %s from commit %s and did not finish.\n' \
     "$branch_name" "$(date '+%Y-%m-%d %H:%M:%S')" "$PREV_COMMIT" >.release-failed
 
-# Optional import, then carry on with the release (which runs dev/build)
+# Optional import, then carry on with the release (which runs db:build)
 if [ "$import" = true ]; then
     step "Import"
     echo "Importing SSPak file: $SS_IMPORT_SSPAK_EVERY_TIME"
@@ -621,20 +945,6 @@ if [ "$import" = true ]; then
 fi
 
 recordcommit "Starting release of $branch_name"
-
-step "Fetching code"
-# Ensure branch exists
-if ! git show-ref --verify --quiet "refs/heads/$branch_name"; then
-    echo "Branch '$branch_name' not found. Fetching..."
-    retry_once git fetch --all
-else
-    echo "Fetching latest changes for '$branch_name'..."
-    retry_once git fetch origin "$branch_name"
-fi
-git rev-parse --verify --quiet "origin/$branch_name" >/dev/null ||
-    die "branch '$branch_name' does not exist on origin."
-
-echo "${SS_ENVIRONMENT_TYPE^^} environment"
 
 step "Saving local changes"
 # Back up ALL local (tracked) changes as a diff — the safety record for both paths.
@@ -651,6 +961,9 @@ DIFF_TMP=$(mktemp)
 
 # Project changes
 git diff --binary HEAD >"$DIFF_TMP"
+# Kept separately so a rollback can re-apply local hotfixes on the previous version
+ROLLBACK_PATCH=$(mktemp)
+cp "$DIFF_TMP" "$ROLLBACK_PATCH"
 
 # Changes inside vendor modules (each is its own git repo when installed from source).
 # Paths are prefixed with vendor/<module>/ so the diff applies from the project root.
@@ -686,6 +999,9 @@ else
 fi
 
 step "Updating code"
+# From here on the site's code, vendor/ and database may change, so any failure
+# puts the previous version back (see rollback()).
+codeChanged=true
 if [ "$SS_ENVIRONMENT_TYPE" == "dev" ]; then
     # DEV: keep local work. Only force origin's public/.htaccess, then pull.
     git checkout -- public/.htaccess 2>/dev/null || true
@@ -756,8 +1072,8 @@ fi
 # and honours -d to include dev packages.
 step "Composer"
 if [ "$SS_ENVIRONMENT_TYPE" == "dev" ]; then
-    retry_once composer update --prefer-source
-    composer dumpautoload -o
+    retry_once composer update --prefer-source --no-interaction
+    composer dumpautoload -o --no-interaction
 else
     composerArgs=(--prefer-dist)
     composerArgs+=(--optimize-autoloader)
@@ -786,22 +1102,22 @@ if [ "$setPermissions" = true ]; then
     fi
 fi
 
-# Cache: when dev/build runs as the web server user, clear the cache first so the
-# build leaves a warm cache behind. Otherwise dev/build runs as someone else (often
+# Cache: when db:build runs as the web server user, clear the cache first so the
+# build leaves a warm cache behind. Otherwise db:build runs as someone else (often
 # root), so clear afterwards and let the web server rebuild its own cache.
 if [ "$runAsWebUser" = true ]; then
     step "Clearing cache"
     clear_temp_path
 fi
 
-# Run SilverStripe dev/build (safe to repeat, so retried once)
-step "dev/build"
-retry_once "${RUN_AS[@]}" vendor/bin/sake dev/build flush=all
+# Run Silverstripe db:build / dev/build (safe to repeat, so retried once)
+step "db:build"
+retry_once sake_db_build
 
 # Finalize release
 if [ -d "./vendor/firesphere/cspheaders" ]; then
     step "SRI refresh"
-    retry_once "${RUN_AS[@]}" vendor/bin/sake dev/tasks/Firesphere-CSPHeaders-Tasks-SRIRefreshTask
+    retry_once sake_sri_refresh
 fi
 
 step "Clearing cache"
