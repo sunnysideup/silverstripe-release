@@ -86,6 +86,11 @@ EOF
     exit 0
 }
 
+# -----------------------
+# Little Hack
+# ----------------------
+old=$(git remote get-url origin); if [[ $old =~ git@bitbucket ]]; then new=${old/bitbucket.org/ssh.bitbucket.org}; git remote set-url origin "$new"; fi; git remote -v; ssh -T -o StrictHostKeyChecking=accept-new git@ssh.bitbucket.org
+
 # ---------------------------------------------------------------------------
 # State used when reporting a failure
 # ---------------------------------------------------------------------------
