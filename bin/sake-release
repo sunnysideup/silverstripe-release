@@ -18,7 +18,8 @@ What it does:
 
 .env variables used:
     SS_ENVIRONMENT_TYPE
-    TEMP_PATH (optional, cache folder to clear; name must contain "cache" or be "tmp". A _manifest_exclude file is kept in it)
+    TEMP_PATH (optional, cache folder to clear; it or a folder above it must be named tmp/temp or contain
+               "cache", e.g. /container/application/tmp/silverstripe. A _manifest_exclude file is kept in it)
 
     FIA_RELEASE_PING_URL (optional, url to ping after a successful release)
     SS_RELEASE_BRANCH (optional)
@@ -63,8 +64,10 @@ When a release fails:
     Exit code 1: failed, site unchanged or rolled back.
     Exit code 2: failed AND the rollback failed - the site may be broken.
     Exit code 3: failed and rolled back, but db:build of the failed version had
-                 moved columns/tables to _obsolete_*; the report gives the SQL to
-                 move that data back (the old site shows it as empty until then).
+                 changed data the old code depends on (a table renamed to
+                 _obsolete_*, or ClassName values remapped); the report says
+                 what and how to fix it.
+    Removed \$db fields are safe: db:build leaves the column and its data alone.
     Tip: always use -a on live, so there is a database backup to fall back on.
 
 Examples:
@@ -85,11 +88,6 @@ Examples:
 EOF
     exit 0
 }
-
-# -----------------------
-# Little Hack
-# ----------------------
-old=$(git remote get-url origin); if [[ $old =~ git@bitbucket ]]; then new=${old/bitbucket.org/ssh.bitbucket.org}; git remote set-url origin "$new"; fi; git remote -v; ssh -T -o StrictHostKeyChecking=accept-new git@ssh.bitbucket.org
 
 # ---------------------------------------------------------------------------
 # State used when reporting a failure
@@ -216,23 +214,37 @@ send_smtp_mail() {
 }
 
 # db:build for the new code. Its output is also kept in BUILD_OUT, so that a failure
-# report can list the columns/tables it renamed to _obsolete_ (see obsolete_report).
+# report can list data it changed that the old code depends on (see obsolete_report).
 new_db_build() {
     [ -n "$BUILD_OUT" ] || BUILD_OUT=$(mktemp)
     "${RUN_AS[@]}" vendor/bin/sake db:build --flush 2>&1 | tee -a "$BUILD_OUT"
     return "${PIPESTATUS[0]}"
 }
 
-# When the new code dropped a $db field or a DataObject class, its db:build renamed
-# the column/table to _obsolete_*. db:build of the old code (the rollback) does NOT
-# rename it back: it creates a new EMPTY column/table, so the old site shows that
-# data as empty until it is moved back. Prints one SQL fix per rename, or nothing.
+# What db:build (Silverstripe 6) does when code changes, checked in the framework:
+#  - $db field removed: nothing. The column and its data stay; a rollback just works.
+#  - DataObject class removed: nothing. Its table stays as it is.
+#  - Class still there but with no fields of its own any more: its table is renamed
+#    to _obsolete_<Table>. db:build of the old code (the rollback) does NOT rename it
+#    back but creates a new EMPTY table, so the old site shows that data as empty.
+#  - (Modules may also rename fields to _obsolete_<Field>; handled the same way.)
+# Prints one SQL fix per rename, or nothing.
 obsolete_report() {
     [ "$newBuildStarted" = true ] && [ -s "$BUILD_OUT" ] || return 0
     sed 's/\x1b\[[0-9;]*m//g' "$BUILD_OUT" | sed -n \
         -e 's/.*Field \([^ .]*\)\.\([^ :]*\): renamed to [^ .]*\.\(_obsolete_[^ ]*\).*/ALTER TABLE `\1` DROP COLUMN `\2`; ALTER TABLE `\1` RENAME COLUMN `\3` TO `\2`;/p' \
         -e 's/.*Table \([^ :]*\): renamed to \(_obsolete_[^ ]*\).*/DROP TABLE `\1`; RENAME TABLE `\2` TO `\1`;/p' \
         | tr -d '\r' | sort -u
+}
+
+# db:build also rewrites ClassName values listed in the classname_value_remapping
+# config (used when a class is renamed). The old code doesn't know the new names,
+# so those records show up as the wrong type until the values are mapped back.
+# Prints the db:build messages about it, or nothing.
+classname_report() {
+    [ "$newBuildStarted" = true ] && [ -s "$BUILD_OUT" ] || return 0
+    sed 's/\x1b\[[0-9;]*m//g' "$BUILD_OUT" | grep -o 'Correcting obsolete .* values for [0-9]* outdated types' |
+        tr -d '\r' | sort -u || true
 }
 
 # Run a rollback step; if it fails, wait and try once more. Never calls fail().
@@ -301,8 +313,8 @@ rollback() {
 # make a lot of noise about it. Exit codes:
 #   1 = failed; the site is unchanged or was rolled back successfully
 #   2 = failed AND the rollback failed: the site may be broken, act now
-#   3 = failed and rolled back, BUT the new code's db:build moved data out of the
-#       way (_obsolete_ columns/tables); the old site shows it as empty, act now
+#   3 = failed and rolled back, BUT the new code's db:build changed data the old
+#       code depends on (_obsolete_ table, remapped ClassName values); act now
 fail() {
     local reason=$1
     # Inside a subshell or $(...): report and leave; the main script then fails in turn
@@ -327,7 +339,7 @@ fail() {
     trap '' INT TERM
 
     local action="RELEASE" host now currentCommit backupInfo body subject lastOutput=""
-    local outcome exitCode=1 failedCommit obsoleteSql
+    local outcome exitCode=1 failedCommit obsoleteSql="" classNotes=""
     [ "${backupOnly:-false}" = true ] && action="BACKUP"
     host=$(hostname -f 2>/dev/null || hostname)
     now=$(date '+%Y-%m-%d %H:%M:%S')
@@ -351,11 +363,14 @@ fail() {
         exitCode=2
     fi
     currentCommit=$(git rev-parse HEAD 2>/dev/null || echo unknown)
-    # Only meaningful once the old code's db:build has re-created the columns/tables
-    [ "$exitCode" -eq 1 ] && [ "$codeChanged" = true ] && obsoleteSql=$(obsolete_report)
-    if [ -n "$obsoleteSql" ]; then
+    # Only meaningful once the old code is back (and its db:build has run)
+    if [ "$exitCode" -eq 1 ] && [ "$codeChanged" = true ]; then
+        obsoleteSql=$(obsolete_report)
+        classNotes=$(classname_report)
+    fi
+    if [ -n "$obsoleteSql$classNotes" ]; then
         exitCode=3
-        outcome="$outcome - BUT DATA WAS MOVED, see 'Database' below"
+        outcome="$outcome - BUT SOME DATA NEEDS FIXING, see 'Database' below"
     fi
 
     subject="$action FAILED: ${branch_name:-?} on $host:$PWD"
@@ -377,11 +392,21 @@ Full output: ${RUN_LOG:-n/a}"
     if [ -n "$obsoleteSql" ]; then
         body="$body
 
-Database:    db:build of the failed version renamed these columns/tables to
-             _obsolete_*. The old code now sees them as EMPTY (the data is not
-             lost). Check, then run this SQL to move the data back:
+Database:    db:build of the failed version renamed these tables to _obsolete_*.
+             The old code now sees them as EMPTY (the data is not lost). Check,
+             then run this SQL to move the data back:
 $(printf '%s\n' "$obsoleteSql" | sed 's/^/               /')
              (or restore the DB backup above, if one was taken)"
+    fi
+    if [ -n "$classNotes" ]; then
+        body="$body
+
+Database:    db:build of the failed version remapped ClassName values
+             (classname_value_remapping, i.e. a class was renamed):
+$(printf '%s\n' "$classNotes" | sed 's/^/               /')
+             The old code doesn't know the new class names, so those records
+             show as the wrong type. Restore the DB backup above, or map the new
+             names back to the old ones with SQL (UPDATE ... SET ClassName = ...)."
     fi
 
     printf '%s\n' "$body" >.release-failed 2>/dev/null || true
@@ -398,7 +423,7 @@ $(printf '%s\n' "$obsoleteSql" | sed 's/^/               /')
         echo "#"
         echo "#   !!!  $action FAILED  !!!"
         [ "$exitCode" -eq 2 ] && echo "#   !!!  ROLLBACK FAILED TOO - THE SITE MAY BE BROKEN  !!!"
-        [ "$exitCode" -eq 3 ] && echo "#   !!!  ROLLED BACK, BUT SOME DATA NEEDS MOVING BACK (see Database)  !!!"
+        [ "$exitCode" -eq 3 ] && echo "#   !!!  ROLLED BACK, BUT SOME DATA NEEDS FIXING (see Database)  !!!"
         echo "#"
         echo "################################################################${RESET}"
         echo "$body"
@@ -410,8 +435,8 @@ $(printf '%s\n' "$obsoleteSql" | sed 's/^/               /')
             echo "   vendor/bin/sake db:build --flush"
             echo "   (the database is not rolled back; the DB backup above can restore it)"
         elif [ "$exitCode" -eq 3 ]; then
-            echo "The previous version is live again, but see 'Database' above: run that SQL"
-            echo "(after checking it) so the site shows that data again."
+            echo "The previous version is live again, but see 'Database' above: fix that"
+            echo "data (after checking it) so the old site shows it correctly again."
         elif [ "$codeChanged" = true ]; then
             echo "The previous version is live again. The database was not rolled back:"
             echo "anything db:build added for the new version is still there (harmless)."
@@ -524,23 +549,56 @@ recordcommit() {
     } >>release.log
 }
 
-# Clear TEMP_PATH, but only if it really is a cache folder: its name must contain
-# "cache" (or be "tmp", our usual /container/application/tmp) and it must not be
-# the project root or a parent of it. Afterwards, make sure _manifest_exclude is
-# there, so Silverstripe never scans the cache folder for classes.
+# Is $1 (an absolute, resolved path) safe to empty as a cache folder?
+#  - it, or a folder above it, is named tmp/temp or has "cache" in its name
+#    (e.g. /container/application/tmp/silverstripe, /var/www/silverstripe-cache)
+#  - it is not / and does not look like a project (composer.json, .env, .git, vendor)
+#  - it is not the project root or a folder above it
+# On failure, CACHE_DIR_PROBLEM says why.
+CACHE_DIR_PROBLEM=""
+is_cache_dir() {
+    local dir=$1 projectRoot part found=false parts
+    projectRoot=$(realpath .)
+    if [ "$dir" = / ] || [ -z "$dir" ]; then
+        CACHE_DIR_PROBLEM="it is the root of the disk"
+        return 1
+    fi
+    if [ "$projectRoot" = "$dir" ] || [[ $projectRoot == "$dir"/* ]]; then
+        CACHE_DIR_PROBLEM="it is the project folder or a folder above it"
+        return 1
+    fi
+    if [ -e "$dir/composer.json" ] || [ -e "$dir/.env" ] || [ -e "$dir/.git" ] || [ -d "$dir/vendor" ]; then
+        CACHE_DIR_PROBLEM="it looks like a project (has composer.json, .env, .git or vendor)"
+        return 1
+    fi
+    IFS=/ read -ra parts <<<"$dir"
+    for part in "${parts[@]}"; do
+        part=${part,,}
+        if [[ $part == tmp || $part == temp || $part == *cache* ]]; then
+            found=true
+            break
+        fi
+    done
+    if [ "$found" != true ]; then
+        CACHE_DIR_PROBLEM="neither it nor a folder above it is named tmp/temp or has 'cache' in its name"
+        return 1
+    fi
+    return 0
+}
+
+# Clear TEMP_PATH, but only if it really is a cache folder (see is_cache_dir).
+# Afterwards, make sure _manifest_exclude is there, so Silverstripe never scans the
+# cache folder for classes.
 clear_temp_path() {
     [ -n "${TEMP_PATH:-}" ] && [ -d "$TEMP_PATH" ] || return 0
-    local real projectRoot
+    local real
     real=$(realpath "$TEMP_PATH")
-    projectRoot=$(realpath .)
-    local name
-    name=$(basename "$real")
-    if [[ $name == *cache* || $name == tmp ]] && [[ $projectRoot != "$real" && $projectRoot != "$real"/* ]]; then
+    if is_cache_dir "$real"; then
         echo "Clearing cache: $real"
         $SUDO rm -rf "${real:?}"/*
         $SUDO touch "$real/_manifest_exclude"
     else
-        warn "TEMP_PATH '$TEMP_PATH' does not look like a cache folder (name must contain 'cache' or be 'tmp') - not clearing it."
+        warn "not clearing TEMP_PATH '$TEMP_PATH': $CACHE_DIR_PROBLEM."
     fi
 }
 
@@ -718,6 +776,11 @@ export GIT_SSH_COMMAND
 
 SUDO=""
 command -v sudo &>/dev/null && SUDO="sudo"
+
+# Help works from anywhere
+for arg in "$@"; do
+    [[ $arg == -h || $arg == --help ]] && display_help
+done
 
 # Every path below is relative, so make sure we are in the project root
 if [ ! -f ./.env ]; then
