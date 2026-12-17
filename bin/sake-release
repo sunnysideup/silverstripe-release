@@ -42,11 +42,17 @@ Options:
    -e    Override environment type set in .env
    -i    Import an sspak file, then release (a backup is always taken first)
    -w    Run as specified user (default: no; '-w' on its own means www-data)
-   -p    Set permissions (user default: www-data)
+   -p    Set permissions on public/assets (+ GraphQL folders): owned by you, group of the
+         web user (default www-data), dirs 775, files 664
    -u    Composer update instead of install
    -d    Include dev packages
    -t    Send a test failure notification (email/webhook/syslog) and exit
    -h    Show this help
+
+sudo:
+    Run this as your normal deploy user (not root, not via 'sudo -u www-data').
+    sudo is only used to clear caches/set permissions and to run sake as the -w user.
+    With NOPASSWD sudo there is no prompt at all. Otherwise it asks once, at the start.
 
 Backups are saved as ./__backups/backup-YYYYMMDD-HHMMSS.sspak and kept for 21 days.
 The full output of every run is saved in ./_release_logs/ (kept for 21 days).
@@ -96,6 +102,9 @@ Examples:
 
    # Release, set permissions, update composer
    vendor/bin/sake-release -p -u
+
+   # Release 'develop', sake runs as www-data, fix asset permissions
+   vendor/bin/sake-release -a -p -w www-data develop
 
    # Release, with new data
    vendor/bin/sake-release -i new-data.sspak
@@ -317,7 +326,7 @@ rollback() {
     fi
     [ "$runAsWebUser" != true ] && clear_temp_path
     if [ -d public/.cache ]; then
-        $SUDO rm -rf public/.cache/*
+        $SUDO rm -rf public/.cache/* || warn "could not clear public/.cache"
     fi
     if [ "$healthCheck" = on ] && ! site_loads_or_recover; then
         echo "The previous version does not load either." >&2
@@ -613,8 +622,8 @@ clear_temp_path() {
     real=$(realpath "$TEMP_PATH")
     if is_cache_dir "$real"; then
         echo "Clearing cache: $real"
-        $SUDO rm -rf "${real:?}"/*
-        $SUDO touch "$real/_manifest_exclude"
+        $SUDO rm -rf "${real:?}"/* || warn "could not remove everything in $real (files owned by another user? run with sudo rights)"
+        $SUDO touch "$real/_manifest_exclude" || warn "could not create $real/_manifest_exclude"
     else
         warn "not clearing TEMP_PATH '$TEMP_PATH': $CACHE_DIR_PROBLEM."
     fi
@@ -830,10 +839,10 @@ resolve_web_user() {
     fi
     RECOVER_AS=()
     if [ "$WEB_USER" != "$(id -un)" ]; then
-        if [ -n "$SUDO" ]; then
-            RECOVER_AS=(sudo -u "$WEB_USER")
+        if [ "$CAN_BECOME_USER" = true ] && sudo -n -u "$WEB_USER" true 2>/dev/null; then
+            RECOVER_AS=(sudo -n -u "$WEB_USER")
         else
-            warn "the web server runs as $WEB_USER but sudo is not available; the dev-mode rebuild will run as $(id -un)"
+            warn "the web server runs as $WEB_USER but this user can't sudo to it without a password; the dev-mode rebuild will run as $(id -un)"
             WEB_USER=$(id -un)
         fi
     fi
@@ -851,7 +860,7 @@ site_loads_or_recover() {
     warn "the site does not load (HTTP $SITE_CODE, $SITE_BYTES bytes): trying a dev-mode rebuild"
     clear_temp_path
     if [ -d public/.cache ]; then
-        $SUDO rm -rf public/.cache/*
+        $SUDO rm -rf public/.cache/* || warn "could not clear public/.cache"
     fi
     echo "Running as $WEB_USER (.env is NOT changed):"
     echo "   SS_ENVIRONMENT_TYPE=dev SS_ALLOW_AS_DEV_SITE=true vendor/bin/sake db:build --flush"
@@ -912,8 +921,56 @@ else
 fi
 export GIT_SSH_COMMAND
 
-SUDO=""
-command -v sudo &>/dev/null && SUDO="sudo"
+# sudo is set up after the options are read (see setup_sudo below)
+SUDO=""             # prefix for commands that need root: "" or "sudo -n"
+CAN_BECOME_USER=false # true if we can run commands as another user (the web user)
+SUDO_KEEPALIVE=""
+
+# Decide how (and whether) to use sudo, without ever asking for a password when
+# none is needed.
+#
+# Why not just "sudo -v"? sudo -v asks for a password unless EVERY sudoers entry
+# for this user has NOPASSWD (sudoers option verifypw=all, the default). On Ubuntu
+# a user in the 'sudo' group (%sudo ALL=(ALL:ALL) ALL) with an extra NOPASSWD rule
+# can run "sudo ls" without a password, yet still gets a prompt from "sudo -v".
+# "sudo -n true" checks the rule that really applies, and never prompts.
+#
+# After this, every sudo call uses -n: it never stops the release halfway to
+# ask for a password; it fails instead (and that failure is reported).
+setup_sudo() {
+    if [ "$(id -u)" = 0 ]; then
+        SUDO=""
+        command -v sudo &>/dev/null && CAN_BECOME_USER=true
+        return 0
+    fi
+    command -v sudo &>/dev/null || return 0
+
+    if sudo -n true 2>/dev/null; then
+        SUDO="sudo -n"
+        CAN_BECOME_USER=true
+        return 0
+    fi
+
+    # A password is really needed. Only ask if someone is at the terminal and this
+    # user can use sudo at all (asking www-data for a password it doesn't have
+    # would just hang or fail).
+    if [ -t 0 ] && id -nG | grep -qwE 'sudo|admin|wheel'; then
+        echo "sudo needs your password (for clearing caches and setting permissions):"
+        sudo -v || die "sudo is needed (cache clearing / permissions) but could not be authorised"
+        SUDO="sudo -n"
+        CAN_BECOME_USER=true
+        # Keep the password fresh, so sudo can never stop a release halfway.
+        # (closes the lock fd and stops by itself if this script is killed outright)
+        (
+            exec 9>&-
+            while sleep 50 && kill -0 "$$" 2>/dev/null; do sudo -n true 2>/dev/null || exit; done
+        ) &
+        SUDO_KEEPALIVE=$!
+        return 0
+    fi
+
+    warn "$(id -un) can't use sudo without a password here, so the release runs without sudo (cache files owned by another user may not be cleared)."
+}
 
 # Help works from anywhere
 for arg in "$@"; do
@@ -1032,19 +1089,42 @@ fi
 
 # Work out who runs sake (and the permission fixes). RUN_AS is an array so it is
 # safe to expand as "${RUN_AS[@]}" whether it is empty or not.
+setup_sudo
+
 RUN_AS=()
 runAsWebUser=false
 if [ -n "$wwwDataUser" ]; then
     id -u "$wwwDataUser" &>/dev/null || die "user '$wwwDataUser' does not exist (did you mean a branch? Put -w last or give it a user)"
     if [ "$(id -un)" = "$wwwDataUser" ]; then
         runAsWebUser=true
-    elif [ -n "$SUDO" ]; then
-        RUN_AS=(sudo -u "$wwwDataUser")
+    elif [ "$CAN_BECOME_USER" = true ]; then
+        sudo -n -u "$wwwDataUser" true 2>/dev/null ||
+            die "sudo works for $(id -un), but not to run commands as '$wwwDataUser' (check 'sudo -l': the rule needs (ALL) or ($wwwDataUser))"
+        RUN_AS=(sudo -n -u "$wwwDataUser")
         runAsWebUser=true
     else
         warn "sudo is not available, running as $(id -un) instead of $wwwDataUser"
     fi
 fi
+
+# The release's own bookkeeping files must be writable by whoever runs it. They are
+# often left owned by www-data by an earlier run as that user (e.g. via sudo -u).
+fix_release_file_ownership() {
+    local f notWritable=() me
+    [ "$(id -u)" = 0 ] && return 0
+    me=$(id -un)
+    for f in .release.lock release.log .release-failed release-running _release_logs _diffs __backups; do
+        [ -e "$f" ] && [ ! -w "$f" ] && notWritable+=("$f")
+    done
+    [ "${#notWritable[@]}" -eq 0 ] && return 0
+    if [ -n "$SUDO" ]; then
+        echo "Taking ownership of release files left by another user: ${notWritable[*]}"
+        $SUDO chown -R "$me" "${notWritable[@]}" || die "could not take ownership of: ${notWritable[*]}"
+    else
+        die "not writable by $me: ${notWritable[*]}. Fix once with: sudo chown -R $me ${notWritable[*]}"
+    fi
+}
+fix_release_file_ownership
 
 # Only one release at a time. flock is atomic and the lock is released automatically
 # when this script exits, however it exits, so it can never go stale.
@@ -1059,20 +1139,8 @@ fi
 # Marker file used by older versions of this script
 rm -f release-running
 
-# If this release will need sudo, ask for its password now (before anything changes)
-# and keep it fresh, so sudo can never stop a release halfway to ask for it.
-if [ -n "$SUDO" ] && [ "$(id -u)" != 0 ]; then
-    sudo -v || die "sudo is needed (cache clearing / permissions) but could not be authorised"
-    # (closes the lock fd and stops by itself if this script is killed outright)
-    (
-        exec 9>&-
-        while sleep 50 && kill -0 "$$" 2>/dev/null; do sudo -n true 2>/dev/null || exit; done
-    ) &
-    SUDO_KEEPALIVE=$!
-fi
-
-# Nothing in a release reads the keyboard from here on (CTRL+C still works, and
-# sudo still asks for its password on the terminal if it needs one).
+# Nothing in a release reads the keyboard from here on (CTRL+C still works; sudo
+# was set up above and is only ever called with -n, so it never asks either).
 exec </dev/null
 
 # From here on every failure is reported loudly
@@ -1378,12 +1446,20 @@ composer vendor-expose
 if [ "$setPermissions" = true ]; then
     step "Permissions"
     permDirs=(public/assets .graphql-generated public/_graphql)
-    if [ "${#RUN_AS[@]}" -gt 0 ]; then
-        # Try as the web user first; if it can't write here, create them with sudo
-        "${RUN_AS[@]}" mkdir -p "${permDirs[@]}" 2>/dev/null || $SUDO mkdir -p "${permDirs[@]}"
-        $SUDO chown -R "$wwwDataUser" "${permDirs[@]}"
+    # Owner: whoever runs the release (so you can still edit/deploy them);
+    # group: the web user's, with group write (dirs 775, files 664).
+    permOwner=$(id -un)
+    [ "$permOwner" = root ] && permOwner=${SUDO_USER:-$wwwDataUser}
+    [ "$permOwner" = root ] && permOwner=$wwwDataUser
+    permGroup=$(id -gn "$wwwDataUser")
+    mkdir -p "${permDirs[@]}" 2>/dev/null || $SUDO mkdir -p "${permDirs[@]}"
+    if [ -n "$SUDO" ] || [ "$(id -u)" = 0 ]; then
+        echo "Setting $permOwner:$permGroup, dirs 775, files 664 on: ${permDirs[*]}"
+        $SUDO chown -R "$permOwner:$permGroup" "${permDirs[@]}"
+        $SUDO find "${permDirs[@]}" -type d -exec chmod 775 {} +
+        $SUDO find "${permDirs[@]}" -type f -exec chmod 664 {} +
     else
-        mkdir -p "${permDirs[@]}"
+        warn "-p needs sudo (to change files the web server created); permissions were not changed"
     fi
 fi
 
@@ -1411,7 +1487,7 @@ if [ "$runAsWebUser" != true ]; then
     clear_temp_path
 fi
 if [ -d public/.cache ]; then
-    $SUDO rm -rf public/.cache/*
+    $SUDO rm -rf public/.cache/* || warn "could not clear public/.cache"
 fi
 
 if [ "$healthCheck" != off ]; then
