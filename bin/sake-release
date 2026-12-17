@@ -43,7 +43,7 @@ Options:
    -i    Import an sspak file, then release (a backup is always taken first)
    -w    Run as specified user (default: no; '-w' on its own means www-data)
    -p    Set permissions on public/assets (+ GraphQL folders): owned by you, group of the
-         web user (default www-data), dirs 775, files 664
+         web user (default www-data), dirs 2775, files 664
    -u    Composer update instead of install
    -d    Include dev packages
    -t    Send a test failure notification (email/webhook/syslog) and exit
@@ -831,8 +831,13 @@ site_loads() {
 resolve_web_user() {
     WEB_USER=${wwwDataUser:-${SS_RELEASE_WEB_USER:-}}
     if [ -z "$WEB_USER" ]; then
+        # Prefer PHP running as this user (single-user hosts such as SiteHost, where
+        # ps may also list other accounts' PHP processes), else the first non-root one
         WEB_USER=$(ps -eo user=,comm= 2>/dev/null |
-            awk '$1 != "root" && $2 ~ /^(php-fpm|php-cgi|apache2|httpd|frankenphp|lsphp)/ { print $1; exit }') || true
+            awk -v me="$(id -un)" '$1 != "root" && $2 ~ /^(php-fpm|php-cgi|apache2|httpd|frankenphp|lsphp)/ {
+                if ($1 == me) { found = me; exit }
+                if (first == "") first = $1
+            } END { print (found != "" ? found : first) }') || true
     fi
     if [ -z "$WEB_USER" ] || ! id -u "$WEB_USER" &>/dev/null; then
         WEB_USER=$(id -un)
@@ -938,6 +943,14 @@ SUDO_KEEPALIVE=""
 # After this, every sudo call uses -n: it never stops the release halfway to
 # ask for a password; it fails instead (and that failure is reported).
 setup_sudo() {
+    # sudo is only really needed to run as another user (-w) or to fix permissions
+    # (-p). On hosts where one user owns everything and PHP runs as that user too
+    # (e.g. SiteHost), neither applies: then a missing or password-only sudo is fine
+    # and is never asked for or warned about.
+    local sudoNeeded=false
+    [ "$setPermissions" = true ] && sudoNeeded=true
+    [ -n "$wwwDataUser" ] && [ "$wwwDataUser" != "$(id -un)" ] && sudoNeeded=true
+
     if [ "$(id -u)" = 0 ]; then
         SUDO=""
         command -v sudo &>/dev/null && CAN_BECOME_USER=true
@@ -954,6 +967,8 @@ setup_sudo() {
     # A password is really needed. Only ask if someone is at the terminal and this
     # user can use sudo at all (asking www-data for a password it doesn't have
     # would just hang or fail).
+    [ "$sudoNeeded" = true ] || return 0
+
     if [ -t 0 ] && id -nG | grep -qwE 'sudo|admin|wheel'; then
         echo "sudo needs your password (for clearing caches and setting permissions):"
         sudo -v || die "sudo is needed (cache clearing / permissions) but could not be authorised"
@@ -1454,9 +1469,10 @@ if [ "$setPermissions" = true ]; then
     permGroup=$(id -gn "$wwwDataUser")
     mkdir -p "${permDirs[@]}" 2>/dev/null || $SUDO mkdir -p "${permDirs[@]}"
     if [ -n "$SUDO" ] || [ "$(id -u)" = 0 ]; then
-        echo "Setting $permOwner:$permGroup, dirs 775, files 664 on: ${permDirs[*]}"
+        echo "Setting $permOwner:$permGroup, dirs 2775, files 664 on: ${permDirs[*]}"
         $SUDO chown -R "$permOwner:$permGroup" "${permDirs[@]}"
-        $SUDO find "${permDirs[@]}" -type d -exec chmod 775 {} +
+        # setgid (2775): new files/folders keep the web user's group
+        $SUDO find "${permDirs[@]}" -type d -exec chmod 2775 {} +
         $SUDO find "${permDirs[@]}" -type f -exec chmod 664 {} +
     else
         warn "-p needs sudo (to change files the web server created); permissions were not changed"
