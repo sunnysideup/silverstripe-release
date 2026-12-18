@@ -10,10 +10,12 @@ Usage:
   vendor/bin/sake-release [options] [branch]
 
 What it does:
-    Runs a git pull, composer update, db:build and optionally backups the site.
+    Runs a git pull, composer update, dev/build and optionally backups the site.
     You can also import an sspak file, set permissions, update composer, include dev packages and run as a different user.
-    Runs vendor/bin/sake db:build --flush and, if firesphere/cspheaders is installed,
-    vendor/bin/sake tasks:srirefresh (Silverstripe 6+).
+    Runs vendor/bin/sake dev/build flush=all and, if firesphere/cspheaders is installed,
+    vendor/bin/sake dev/tasks/Firesphere-CSPHeaders-Tasks-SRIRefreshTask (Silverstripe 4/5).
+    The installed framework is checked before every build: if a release (or a rollback)
+    puts Silverstripe 6 in vendor/, it uses db:build --flush and tasks:srirefresh instead.
     Must be run from the project root (the folder with composer.json and .env).
 
 .env variables used:
@@ -70,27 +72,27 @@ After the release, the site must load:
     If SS_BASE_URL (or SS_RELEASE_CHECK_URL) is set, the page is loaded before and after
     the release. If it no longer loads (HTTP 5xx or an empty page), the script clears the
     cache and runs, as the web server user:
-        SS_ENVIRONMENT_TYPE=dev SS_ALLOW_AS_DEV_SITE=true vendor/bin/sake db:build --flush
+        SS_ENVIRONMENT_TYPE=dev SS_ALLOW_AS_DEV_SITE=true vendor/bin/sake dev/build flush=all
     Those two values apply to that ONE command only: .env is never changed, so the site
     itself never runs in dev mode. If the site still doesn't load, the release fails and
     is rolled back. If the page can't be reached at all (DNS, TLS, firewall), the check
     is skipped with a warning rather than failing a release that may be fine.
 
 When a release fails:
-    git fetch, composer and db:build are retried once automatically. If it still
+    git fetch, composer and dev/build are retried once automatically. If it still
     fails (or you press CTRL+C) after the code was changed, the previous version is
-    released again: previous commit + local changes, composer install, db:build,
+    released again: previous commit + local changes, composer install, dev/build,
     caches cleared. The database is not restored (the DB backup is listed).
     You get a red banner, an email/webhook (if set), a syslog entry and a
     .release-failed file with the details. The next run shows that file again
     until a release succeeds.
     Exit code 1: failed, site unchanged or rolled back.
     Exit code 2: failed AND the rollback failed - the site may be broken.
-    Exit code 3: failed and rolled back, but db:build of the failed version had
+    Exit code 3: failed and rolled back, but dev/build of the failed version had
                  changed data the old code depends on (a table renamed to
                  _obsolete_*, or ClassName values remapped); the report says
                  what and how to fix it.
-    Removed \$db fields are safe: db:build leaves the column and its data alone.
+    Removed \$db fields are safe: dev/build leaves the column and its data alone.
     Tip: always use -a on live, so there is a database backup to fall back on.
 
 Examples:
@@ -124,8 +126,8 @@ branch_name=""
 PREV_COMMIT=""
 PREV_BRANCH=""
 codeChanged=false        # becomes true just before the code is updated; failures after that roll back
-newBuildStarted=false    # becomes true when db:build of the NEW code starts
-BUILD_OUT=""             # copy of that db:build's output
+newBuildStarted=false    # becomes true when dev/build of the NEW code starts
+BUILD_OUT=""             # copy of that dev/build's output
 BACKUP_FILE=""
 backupMade=false
 DIFF_SAVED="none"
@@ -239,19 +241,74 @@ send_smtp_mail() {
             --mail-from "$from" "${rcpt[@]}" --upload-file - "$url"
 }
 
-# db:build for the new code. Its output is also kept in BUILD_OUT, so that a failure
+# ---------------------------------------------------------------------------
+# sake commands. Silverstripe 4/5 sake runs cli-script.php, which never sets an exit
+# code: it exits non-zero only when PHP itself dies (an uncaught exception exits 255),
+# and 0 when a request ends in an HTTP error or a task is missing or disabled. So the
+# output is checked as well. The framework in vendor/ is looked at every time, so a
+# release that upgrades to Silverstripe 6 (or a rollback from one) uses the right commands.
+# ---------------------------------------------------------------------------
+SS_MAJOR=5
+BUILD_CMD=() SRI_CMD=()
+set_sake_commands() {
+    if [ -f vendor/silverstripe/framework/src/Cli/Sake.php ]; then
+        SS_MAJOR=6
+        BUILD_CMD=(vendor/bin/sake db:build --flush)
+        SRI_CMD=(vendor/bin/sake tasks:srirefresh)
+    else
+        SS_MAJOR=5
+        BUILD_CMD=(vendor/bin/sake dev/build flush=all)
+        SRI_CMD=(vendor/bin/sake dev/tasks/Firesphere-CSPHeaders-Tasks-SRIRefreshTask)
+    fi
+}
+
+# dev/build, run after an optional prefix ("${RUN_AS[@]}", "env VAR=value", ...).
+# Shown on screen; also appended to the file in SAKE_COPY if that is set.
+# SS4/5: only a build that printed "Database build completed!" counts as done.
+sake_build() {
+    local out rc
+    set_sake_commands
+    out=$(mktemp)
+    "$@" "${BUILD_CMD[@]}" 2>&1 | tee "$out"
+    rc=${PIPESTATUS[0]}
+    [ -n "${SAKE_COPY:-}" ] && cat "$out" >>"$SAKE_COPY"
+    if [ "$rc" -eq 0 ] && [ "$SS_MAJOR" = 5 ] && ! grep -q 'Database build completed!' "$out"; then
+        echo "dev/build stopped without finishing (no 'Database build completed!' above)" >&2
+        rc=1
+    fi
+    rm -f "$out"
+    return "$rc"
+}
+
+# SRI refresh, after an optional prefix. SS4/5: a missing or disabled task prints
+# "could not be found, is disabled..." and exits 0, so that counts as a failure.
+sake_sri_refresh() {
+    local out rc
+    set_sake_commands
+    out=$(mktemp)
+    "$@" "${SRI_CMD[@]}" 2>&1 | tee "$out"
+    rc=${PIPESTATUS[0]}
+    if [ "$rc" -eq 0 ] && [ "$SS_MAJOR" = 5 ] && grep -qE 'could not be found|task is disabled' "$out"; then
+        echo "SRIRefreshTask did not run (see above)" >&2
+        rc=1
+    fi
+    rm -f "$out"
+    return "$rc"
+}
+
+# dev/build for the new code. Its output is also kept in BUILD_OUT, so that a failure
 # report can list data it changed that the old code depends on (see obsolete_report).
 new_db_build() {
     [ -n "$BUILD_OUT" ] || BUILD_OUT=$(mktemp)
-    "${RUN_AS[@]}" vendor/bin/sake db:build --flush 2>&1 | tee -a "$BUILD_OUT"
-    return "${PIPESTATUS[0]}"
+    SAKE_COPY=$BUILD_OUT sake_build "${RUN_AS[@]}"
 }
 
-# What db:build (Silverstripe 6) does when code changes, checked in the framework:
+# What dev/build (Silverstripe 5, same in 6) does when code changes, checked in the
+# framework (DataObject::requireTable, DBSchemaManager::dontRequireTable/Field):
 #  - $db field removed: nothing. The column and its data stay; a rollback just works.
 #  - DataObject class removed: nothing. Its table stays as it is.
 #  - Class still there but with no fields of its own any more: its table is renamed
-#    to _obsolete_<Table>. db:build of the old code (the rollback) does NOT rename it
+#    to _obsolete_<Table>. dev/build of the old code (the rollback) does NOT rename it
 #    back but creates a new EMPTY table, so the old site shows that data as empty.
 #  - (Modules may also rename fields to _obsolete_<Field>; handled the same way.)
 # Prints one SQL fix per rename, or nothing.
@@ -263,10 +320,10 @@ obsolete_report() {
         | tr -d '\r' | sort -u
 }
 
-# db:build also rewrites ClassName values listed in the classname_value_remapping
+# dev/build also rewrites ClassName values listed in the classname_value_remapping
 # config (used when a class is renamed). The old code doesn't know the new names,
 # so those records show up as the wrong type until the values are mapped back.
-# Prints the db:build messages about it, or nothing.
+# Prints the dev/build messages about it, or nothing.
 classname_report() {
     [ "$newBuildStarted" = true ] && [ -s "$BUILD_OUT" ] || return 0
     sed 's/\x1b\[[0-9;]*m//g' "$BUILD_OUT" | grep -o 'Correcting obsolete .* values for [0-9]* outdated types' |
@@ -285,7 +342,7 @@ rollback_try() {
 # vendor/, the database schema and the caches for it, the same way a release does.
 # Runs from fail() with the ERR trap already off, so nothing here can recurse.
 # The database is NOT restored: an import (-i) or new tables/columns added by
-# db:build stay. The DB backup (if one was taken) is in the failure report.
+# dev/build stay. The DB backup (if one was taken) is in the failure report.
 rollback() {
     local args=(--optimize-autoloader --no-interaction --no-progress)
     echo
@@ -322,9 +379,9 @@ rollback() {
     rollback_try timeout "$COMPOSER_TIMEOUT" composer install "${args[@]}" || return 1
     composer vendor-expose || return 1
     [ "$runAsWebUser" = true ] && clear_temp_path
-    rollback_try "${RUN_AS[@]}" vendor/bin/sake db:build --flush || return 1
+    rollback_try sake_build "${RUN_AS[@]}" || return 1
     if [ -d "./vendor/firesphere/cspheaders" ]; then
-        rollback_try "${RUN_AS[@]}" vendor/bin/sake tasks:srirefresh ||
+        rollback_try sake_sri_refresh "${RUN_AS[@]}" ||
             warn "SRI refresh failed during rollback (the site itself is back)"
     fi
     [ "$runAsWebUser" != true ] && clear_temp_path
@@ -343,7 +400,7 @@ rollback() {
 # make a lot of noise about it. Exit codes:
 #   1 = failed; the site is unchanged or was rolled back successfully
 #   2 = failed AND the rollback failed: the site may be broken, act now
-#   3 = failed and rolled back, BUT the new code's db:build changed data the old
+#   3 = failed and rolled back, BUT the new code's dev/build changed data the old
 #       code depends on (_obsolete_ table, remapped ClassName values); act now
 fail() {
     local reason=$1
@@ -393,7 +450,7 @@ fail() {
         exitCode=2
     fi
     currentCommit=$(git rev-parse HEAD 2>/dev/null || echo unknown)
-    # Only meaningful once the old code is back (and its db:build has run)
+    # Only meaningful once the old code is back (and its dev/build has run)
     if [ "$exitCode" -eq 1 ] && [ "$codeChanged" = true ]; then
         obsoleteSql=$(obsolete_report)
         classNotes=$(classname_report)
@@ -422,7 +479,7 @@ Full output: ${RUN_LOG:-n/a}"
     if [ -n "$obsoleteSql" ]; then
         body="$body
 
-Database:    db:build of the failed version renamed these tables to _obsolete_*.
+Database:    dev/build of the failed version renamed these tables to _obsolete_*.
              The old code now sees them as EMPTY (the data is not lost). Check,
              then run this SQL to move the data back:
 $(printf '%s\n' "$obsoleteSql" | sed 's/^/               /')
@@ -431,7 +488,7 @@ $(printf '%s\n' "$obsoleteSql" | sed 's/^/               /')
     if [ -n "$classNotes" ]; then
         body="$body
 
-Database:    db:build of the failed version remapped ClassName values
+Database:    dev/build of the failed version remapped ClassName values
              (classname_value_remapping, i.e. a class was renamed):
 $(printf '%s\n' "$classNotes" | sed 's/^/               /')
              The old code doesn't know the new class names, so those records
@@ -462,14 +519,14 @@ $(printf '%s\n' "$classNotes" | sed 's/^/               /')
             echo "To put the previous code back by hand:"
             echo "   git checkout -f ${PREV_BRANCH:-$PREV_COMMIT} && git reset --hard $PREV_COMMIT"
             echo "   composer install --no-dev --optimize-autoloader"
-            echo "   vendor/bin/sake db:build --flush"
+            echo "   ${PREV_BUILD_HINT:-vendor/bin/sake dev/build flush=all}"
             echo "   (the database is not rolled back; the DB backup above can restore it)"
         elif [ "$exitCode" -eq 3 ]; then
             echo "The previous version is live again, but see 'Database' above: fix that"
             echo "data (after checking it) so the old site shows it correctly again."
         elif [ "$codeChanged" = true ]; then
             echo "The previous version is live again. The database was not rolled back:"
-            echo "anything db:build added for the new version is still there (harmless)."
+            echo "anything dev/build added for the new version is still there (harmless)."
             echo "Fix the problem and run the release again."
         else
             echo "Nothing on the site was changed. Fix the problem and run the release again."
@@ -485,7 +542,7 @@ die() {
 }
 
 # Run a command; if it fails, wait and try exactly once more. Only used for steps
-# that are safe to repeat (fetching, composer, db:build).
+# that are safe to repeat (fetching, composer, dev/build).
 retry_once() {
     if "$@"; then
         return 0
@@ -891,7 +948,7 @@ resolve_web_user() {
     fi
 }
 
-# Check the site loads; if it doesn't, clear the cache and run db:build in dev mode as
+# Check the site loads; if it doesn't, clear the cache and run dev/build in dev mode as
 # the web server user, then check again. Returns 1 only if the site still doesn't
 # load. Never calls fail() (safe inside rollback()).
 site_loads_or_recover() {
@@ -905,11 +962,13 @@ site_loads_or_recover() {
     if [ -d public/.cache ]; then
         $SUDO rm -rf public/.cache/* || warn "could not clear public/.cache"
     fi
+    # A variable set on the command line wins over .env (Silverstripe's EnvironmentLoader
+    # never overwrites one that is already set), so only this one command runs as dev.
+    set_sake_commands
     echo "Running as $WEB_USER (.env is NOT changed):"
-    echo "   SS_ENVIRONMENT_TYPE=dev SS_ALLOW_AS_DEV_SITE=true vendor/bin/sake db:build --flush"
-    "${RECOVER_AS[@]}" env SS_ENVIRONMENT_TYPE=dev SS_ALLOW_AS_DEV_SITE=true \
-        vendor/bin/sake db:build --flush ||
-        warn "the dev-mode db:build failed (exit code $?)"
+    echo "   SS_ENVIRONMENT_TYPE=dev SS_ALLOW_AS_DEV_SITE=true ${BUILD_CMD[*]}"
+    sake_build "${RECOVER_AS[@]}" env SS_ENVIRONMENT_TYPE=dev SS_ALLOW_AS_DEV_SITE=true ||
+        warn "the dev-mode dev/build failed (exit code $?)"
     if site_loads; then
         echo "The site loads again after the dev-mode rebuild ($(site_code_text))."
         siteNeededRecovery=true
@@ -1275,6 +1334,10 @@ fi
 
 PREV_COMMIT=$(git rev-parse HEAD)
 PREV_BRANCH=$(git symbolic-ref --quiet --short HEAD || true) # empty if detached
+# The build command for the version that is live now (for the manual-rollback hint)
+set_sake_commands
+PREV_BUILD_HINT="${BUILD_CMD[*]}"
+echo "Silverstripe $([ "$SS_MAJOR" = 6 ] && echo 6 || echo 4/5) installed now (build: $PREV_BUILD_HINT)"
 
 # Start release
 touch release.log
@@ -1358,7 +1421,7 @@ if [ "$backupOnly" != true ]; then
         fi
     fi
     if [ "$SS_ENVIRONMENT_TYPE" = live ] && [ "$backup" != true ] && [ "$import" != true ]; then
-        warn "no database backup this run (use -a). If this release fails after db:build, there is no backup to restore from."
+        warn "no database backup this run (use -a). If this release fails after dev/build, there is no backup to restore from."
     fi
 
     step "Fetching code"
@@ -1401,7 +1464,7 @@ fi
 printf 'Release of %s started %s from commit %s and did not finish.\n' \
     "$branch_name" "$(date '+%Y-%m-%d %H:%M:%S')" "$PREV_COMMIT" >.release-failed
 
-# Optional import, then carry on with the release (which runs db:build)
+# Optional import, then carry on with the release (which runs dev/build)
 if [ "$import" = true ]; then
     step "Import"
     echo "Importing SSPak file: $SS_IMPORT_SSPAK_EVERY_TIME"
@@ -1577,23 +1640,23 @@ if [ "$setPermissions" = true ]; then
     fi
 fi
 
-# Cache: when db:build runs as the web server user, clear the cache first so the
-# build leaves a warm cache behind. Otherwise db:build runs as someone else (often
+# Cache: when dev/build runs as the web server user, clear the cache first so the
+# build leaves a warm cache behind. Otherwise dev/build runs as someone else (often
 # root), so clear afterwards and let the web server rebuild its own cache.
 if [ "$runAsWebUser" = true ]; then
     step "Clearing cache"
     clear_temp_path
 fi
 
-# Run Silverstripe db:build (safe to repeat, so retried once)
-step "db:build"
+# Run Silverstripe dev/build (safe to repeat, so retried once)
+step "dev/build"
 newBuildStarted=true
 retry_once new_db_build
 
 # Finalize release
 if [ -d "./vendor/firesphere/cspheaders" ]; then
     step "SRI refresh"
-    retry_once "${RUN_AS[@]}" vendor/bin/sake tasks:srirefresh
+    retry_once sake_sri_refresh "${RUN_AS[@]}"
 fi
 
 step "Clearing cache"
