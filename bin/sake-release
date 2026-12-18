@@ -21,7 +21,10 @@ What it does:
     TEMP_PATH (optional, cache folder to clear; it or a folder above it must be named tmp/temp or contain
                "cache", e.g. /container/application/tmp/silverstripe. A _manifest_exclude file is kept in it)
 
-    FIA_RELEASE_PING_URL (optional, url to ping after a successful release)
+    FIA_RELEASE_PING_URL (optional, url to ping after a successful release; the commit
+                          hash is added to it. The result is always shown)
+    SS_BASIC_AUTH_USER / SS_BASIC_AUTH_PASSWORD (optional; if the ping or the 'site loads'
+                          check gets HTTP 401 without them, it is tried again with them)
     SS_RELEASE_BRANCH (optional)
     SS_RELEASE_LOCK_TIMEOUT (optional, seconds to wait for another running release, default 900)
     SS_RELEASE_MIN_FREE_MB (optional, free disk space needed to start a release, default 1024)
@@ -501,7 +504,7 @@ need_value() {
 
 # Read only the keys we need from .env. Values are taken literally (never executed
 # or expanded), so passwords with $ or spaces elsewhere in .env can't break this.
-ENV_KEYS="SS_ENVIRONMENT_TYPE SS_RELEASE_BRANCH SS_RELEASE_LOCK_TIMEOUT SS_RELEASE_MIN_FREE_MB SS_RELEASE_FAIL_EMAIL SS_RELEASE_FAIL_EMAIL_FROM SS_RELEASE_FAIL_SMTP MAILER_DSN SS_SEND_ALL_EMAILS_FROM SS_RELEASE_FAIL_WEBHOOK FIA_RELEASE_PING_URL TEMP_PATH SS_IMPORT_SSPAK_EVERY_TIME SS_BASE_URL SS_RELEASE_CHECK_URL SS_RELEASE_WEB_USER"
+ENV_KEYS="SS_ENVIRONMENT_TYPE SS_RELEASE_BRANCH SS_RELEASE_LOCK_TIMEOUT SS_RELEASE_MIN_FREE_MB SS_RELEASE_FAIL_EMAIL SS_RELEASE_FAIL_EMAIL_FROM SS_RELEASE_FAIL_SMTP MAILER_DSN SS_SEND_ALL_EMAILS_FROM SS_RELEASE_FAIL_WEBHOOK FIA_RELEASE_PING_URL TEMP_PATH SS_IMPORT_SSPAK_EVERY_TIME SS_BASE_URL SS_RELEASE_CHECK_URL SS_RELEASE_WEB_USER SS_BASIC_AUTH_USER SS_BASIC_AUTH_PASSWORD"
 load_env() {
     local line key value
     while IFS= read -r line || [ -n "$line" ]; do
@@ -793,18 +796,53 @@ healthCheck=off    # on = a site that stops loading fails the release (and rolls
 SITE_CODE=000 SITE_BYTES=0
 WEB_USER="" RECOVER_AS=()
 
+# Basic auth from .env, as a curl config line (so the password never shows up in
+# `ps` or the log). Empty if SS_BASIC_AUTH_USER is not set.
+basic_auth_config() {
+    if [ -n "${SS_BASIC_AUTH_USER:-}" ]; then
+        printf 'user = %s\n' "$(curl_config_quote "$SS_BASIC_AUTH_USER:${SS_BASIC_AUTH_PASSWORD:-}")"
+    fi
+}
+
+# GET $1 with curl and print "<http code> <bytes>". With $2 = auth, sends the basic
+# auth from .env. Follows redirects (curl only sends the login to the same host).
+http_get() {
+    local url=$1 cfg="" out
+    [ "${2:-}" = auth ] && cfg=$(basic_auth_config)
+    out=$(curl -sS -o /dev/null -w '%{http_code} %{size_download}' -L --max-redirs 5 \
+        --max-time 30 --config <(printf '%s\n' "$cfg") "$url" 2>/dev/null) || true
+    printf '%s' "${out:-000 0}"
+}
+
 # Load CHECK_URL once (bypassing page caches) and set SITE_CODE / SITE_BYTES.
-# SITE_CODE is 000 if there was no HTTP answer at all.
+# SITE_CODE is 000 if there was no HTTP answer at all. Tried WITHOUT basic auth
+# first; only on a 401 (and with SS_BASIC_AUTH_USER set) again WITH it.
+# SITE_AUTH says how the last answer was got: "", "with basic auth" or
+# "basic auth REJECTED".
+SITE_AUTH=""
 site_status() {
     local url out sep="?"
     [[ $CHECK_URL == *\?* ]] && sep="&"
     url="${CHECK_URL}${sep}sake-release-check=$(date +%s)"
-    out=$(curl -sS -o /dev/null -w '%{http_code} %{size_download}' -L --max-redirs 5 \
-        --max-time 30 "$url" 2>/dev/null) || true
+    SITE_AUTH=""
+    out=$(http_get "$url")
+    if [ "${out%% *}" = 401 ] && [ -n "${SS_BASIC_AUTH_USER:-}" ]; then
+        out=$(http_get "$url" auth)
+        if [ "${out%% *}" = 401 ]; then
+            SITE_AUTH="basic auth REJECTED"
+        else
+            SITE_AUTH="with basic auth"
+        fi
+    fi
     SITE_CODE=${out%% *}
     SITE_BYTES=${out##* }
     [[ $SITE_CODE =~ ^[0-9]{3}$ ]] || SITE_CODE=000
     [[ $SITE_BYTES =~ ^[0-9]+$ ]] || SITE_BYTES=0
+}
+
+# "HTTP 200" / "HTTP 200, with basic auth" for messages
+site_code_text() {
+    printf 'HTTP %s%s' "$SITE_CODE" "${SITE_AUTH:+, $SITE_AUTH}"
 }
 
 # A Silverstripe site that "does not load" answers 5xx, or 200 with an empty page.
@@ -859,7 +897,7 @@ resolve_web_user() {
 site_loads_or_recover() {
     [ "$healthCheck" = off ] && return 0
     if site_loads; then
-        echo "The site loads (HTTP $SITE_CODE)."
+        echo "The site loads ($(site_code_text))."
         return 0
     fi
     warn "the site does not load (HTTP $SITE_CODE, $SITE_BYTES bytes): trying a dev-mode rebuild"
@@ -873,7 +911,7 @@ site_loads_or_recover() {
         vendor/bin/sake db:build --flush ||
         warn "the dev-mode db:build failed (exit code $?)"
     if site_loads; then
-        echo "The site loads again after the dev-mode rebuild (HTTP $SITE_CODE)."
+        echo "The site loads again after the dev-mode rebuild ($(site_code_text))."
         siteNeededRecovery=true
         return 0
     fi
@@ -881,6 +919,61 @@ site_loads_or_recover() {
     return 1
 }
 siteNeededRecovery=false
+
+# GET $1 with wget (when curl is missing) and print the HTTP code (000 = no answer).
+# With $2 = auth, the basic auth from .env goes in through a private temporary
+# wgetrc file (mode 600, removed straight after), so the password never shows up
+# in `ps`. (wget can't read a wgetrc from a pipe.)
+wget_code() {
+    local url=$1 code rcFile=""
+    local env=()
+    if [ "${2:-}" = auth ]; then
+        rcFile=$(mktemp) || { printf '000'; return 0; }
+        printf 'user = %s\npassword = %s\n' "$SS_BASIC_AUTH_USER" "${SS_BASIC_AUTH_PASSWORD:-}" >"$rcFile"
+        env=(env "WGETRC=$rcFile")
+    fi
+    code=$("${env[@]}" wget -S -O /dev/null --timeout=30 --tries=2 "$url" 2>&1 |
+        awk '/^  HTTP\// { c = $2 } END { print c }') || true
+    [ -n "$rcFile" ] && rm -f "$rcFile"
+    printf '%s' "${code:-000}"
+}
+
+# Ping $1 after a successful release: first WITHOUT basic auth; on HTTP 401, and if
+# SS_BASIC_AUTH_USER is set, once more WITH it. Prints the outcome either way.
+# Never fails the release.
+ping_release() {
+    local url=$1 code how=""
+    if command -v curl &>/dev/null; then
+        code=$(http_get "$url")
+        code=${code%% *}
+    else
+        code=$(wget_code "$url")
+    fi
+    if [ "$code" = 401 ] && [ -n "${SS_BASIC_AUTH_USER:-}" ]; then
+        echo "Ping got HTTP 401: trying again with SS_BASIC_AUTH_USER/SS_BASIC_AUTH_PASSWORD."
+        if command -v curl &>/dev/null; then
+            code=$(http_get "$url" auth)
+            code=${code%% *}
+        else
+            code=$(wget_code "$url" auth)
+        fi
+        how=", with basic auth"
+    fi
+    # Show the ping URL without any user:password@ part
+    local shown=${url/\/\/*@/\/\/}
+    if [[ $code == 2* || $code == 3* ]]; then
+        echo "${GREEN}Release ping OK (HTTP $code$how): $shown${RESET}"
+    elif [ "$code" = 401 ] && [ -n "$how" ]; then
+        warn "release ping refused the basic auth login (HTTP 401): check SS_BASIC_AUTH_USER/SS_BASIC_AUTH_PASSWORD. URL: $shown. The release itself is fine."
+    elif [ "$code" = 401 ]; then
+        warn "release ping needs a login (HTTP 401) and SS_BASIC_AUTH_USER is not set in .env. URL: $shown. The release itself is fine."
+    elif [ "$code" = 000 ]; then
+        warn "release ping got no answer (DNS, TLS, firewall or timeout). URL: $shown. The release itself is fine."
+    else
+        warn "release ping failed (HTTP $code$how). URL: $shown. The release itself is fine."
+    fi
+    return 0
+}
 
 # Any unhandled command failure, or the release being interrupted, ends up in fail()
 trap 'fail "command failed on line $LINENO: $BASH_COMMAND"' ERR
@@ -1256,7 +1349,12 @@ if [ "$backupOnly" != true ]; then
             warn "the site does NOT load before the release (HTTP $SITE_CODE). It will be fixed if possible afterwards, but a release is never rolled back because of it."
         else
             healthCheck=on
-            echo "Site loads now (HTTP $SITE_CODE): it will be checked again after the release (web user: $WEB_USER)."
+            echo "Site loads now ($(site_code_text)): it will be checked again after the release (web user: $WEB_USER)."
+            if [ "$SITE_AUTH" = "basic auth REJECTED" ]; then
+                warn "the site asks for a login and SS_BASIC_AUTH_USER/SS_BASIC_AUTH_PASSWORD were refused, so the check only sees that PHP answers (HTTP 401), not that the page works."
+            elif [ "$SITE_CODE" = 401 ]; then
+                warn "the site asks for a login (HTTP 401) and SS_BASIC_AUTH_USER is not set, so the check only sees that PHP answers, not that the page works."
+            fi
         fi
     fi
     if [ "$SS_ENVIRONMENT_TYPE" = live ] && [ "$backup" != true ] && [ "$import" != true ]; then
@@ -1522,14 +1620,14 @@ rm -f .release-failed
 releaseDone=true
 trap - ERR
 
-# Ping release URL if set. A failed ping is reported but doesn't fail the release.
+# Ping release URL if set. Always reports the result; a failed ping is a warning,
+# never a failed release.
 if [ -n "${FIA_RELEASE_PING_URL:-}" ]; then
-    # Quiet on purpose (no -S): response headers and bodies of a failing ping are noise.
-    pingStatus=0
-    wget -qO /dev/null --timeout=30 --tries=2 "${FIA_RELEASE_PING_URL%/}/$(git rev-parse HEAD)" || pingStatus=$?
-    if [ "$pingStatus" -ne 0 ]; then
-        warn "release ping to $FIA_RELEASE_PING_URL failed (wget exit code $pingStatus). The release itself is fine."
-    fi
+    step "Release ping"
+    ping_release "${FIA_RELEASE_PING_URL%/}/$(git rev-parse HEAD)"
+else
+    echo
+    echo "No FIA_RELEASE_PING_URL in .env: no release ping sent."
 fi
 
 echo
