@@ -20,8 +20,15 @@ What it does:
 
 .env variables used:
     SS_ENVIRONMENT_TYPE
-    TEMP_PATH (optional, cache folder to clear; it or a folder above it must be named tmp/temp or contain
-               "cache", e.g. /container/application/tmp/silverstripe. A _manifest_exclude file is kept in it)
+    SS_FLUSH_ON_DEPLOY (optional, recommended: SS_FLUSH_ON_DEPLOY=".release-flush". Silverstripe's own setting:
+               the web site flushes itself on the first request after that file changes. This script touches
+               it at the end of a release. Works even if the web server's /tmp or PHP setup differs from
+               the command line's)
+    SS_TEMP_PATH (optional, Silverstripe's own setting for its cache folder. This script asks Silverstripe
+               which folder it uses - each user has its own by default - and clears those)
+    TEMP_PATH (optional, one more cache folder to clear; Silverstripe itself does not read this one).
+               Any cache folder, or a folder above it, must be named tmp/temp or contain "cache", e.g.
+               /container/application/tmp/silverstripe. A _manifest_exclude file is kept in it
 
     FIA_RELEASE_PING_URL (optional, url to ping after a successful release; the commit
                           hash is added to it. The result is always shown)
@@ -68,6 +75,12 @@ Before anything changes:
     new composer.json/composer.lock (SSH key or auth.json token). If one can't be
     read, the release stops right there and the site is not touched.
 
+Flushing the web site:
+    dev/build flush=all on the command line does not flush everything the web site uses:
+    PHP for the web keeps its cache in another form, partly in memory (APCu), which no
+    command line script can clear. So the last step tells the web site to flush itself, loads a page so that it
+    happens right away, and checks that it did (the same as opening ?flush=all).
+
 After the release, the site must load:
     If SS_BASE_URL (or SS_RELEASE_CHECK_URL) is set, the page is loaded before and after
     the release. If it no longer loads (HTTP 5xx or an empty page), the script clears the
@@ -77,6 +90,8 @@ After the release, the site must load:
     itself never runs in dev mode. If the site still doesn't load, the release fails and
     is rolled back. If the page can't be reached at all (DNS, TLS, firewall), the check
     is skipped with a warning rather than failing a release that may be fine.
+    /admin is checked in the same way, but if only /admin stays broken you get a
+    warning, not a rollback.
 
 When a release fails:
     git fetch, composer and dev/build are retried once automatically. If it still
@@ -388,6 +403,7 @@ rollback() {
     if [ -d public/.cache ]; then
         $SUDO rm -rf public/.cache/* || warn "could not clear public/.cache"
     fi
+    flush_web_site
     if [ "$healthCheck" = on ] && ! site_loads_or_recover; then
         echo "The previous version does not load either." >&2
         return 1
@@ -561,7 +577,7 @@ need_value() {
 
 # Read only the keys we need from .env. Values are taken literally (never executed
 # or expanded), so passwords with $ or spaces elsewhere in .env can't break this.
-ENV_KEYS="SS_ENVIRONMENT_TYPE SS_RELEASE_BRANCH SS_RELEASE_LOCK_TIMEOUT SS_RELEASE_MIN_FREE_MB SS_RELEASE_FAIL_EMAIL SS_RELEASE_FAIL_EMAIL_FROM SS_RELEASE_FAIL_SMTP MAILER_DSN SS_SEND_ALL_EMAILS_FROM SS_RELEASE_FAIL_WEBHOOK FIA_RELEASE_PING_URL TEMP_PATH SS_IMPORT_SSPAK_EVERY_TIME SS_BASE_URL SS_RELEASE_CHECK_URL SS_RELEASE_WEB_USER SS_BASIC_AUTH_USER SS_BASIC_AUTH_PASSWORD"
+ENV_KEYS="SS_ENVIRONMENT_TYPE SS_RELEASE_BRANCH SS_RELEASE_LOCK_TIMEOUT SS_RELEASE_MIN_FREE_MB SS_RELEASE_FAIL_EMAIL SS_RELEASE_FAIL_EMAIL_FROM SS_RELEASE_FAIL_SMTP MAILER_DSN SS_SEND_ALL_EMAILS_FROM SS_RELEASE_FAIL_WEBHOOK FIA_RELEASE_PING_URL TEMP_PATH SS_IMPORT_SSPAK_EVERY_TIME SS_BASE_URL SS_RELEASE_CHECK_URL SS_RELEASE_WEB_USER SS_BASIC_AUTH_USER SS_BASIC_AUTH_PASSWORD SS_FLUSH_ON_DEPLOY"
 load_env() {
     local line key value
     while IFS= read -r line || [ -n "$line" ]; do
@@ -650,6 +666,10 @@ is_cache_dir() {
         CACHE_DIR_PROBLEM="it is the root of the disk"
         return 1
     fi
+    if [[ $dir == /tmp || $dir == /var/tmp || $dir == /dev/shm ]]; then
+        CACHE_DIR_PROBLEM="it is shared with other programs (use a folder inside it)"
+        return 1
+    fi
     if [ "$projectRoot" = "$dir" ] || [[ $projectRoot == "$dir"/* ]]; then
         CACHE_DIR_PROBLEM="it is the project folder or a folder above it"
         return 1
@@ -673,20 +693,140 @@ is_cache_dir() {
     return 0
 }
 
-# Clear TEMP_PATH, but only if it really is a cache folder (see is_cache_dir).
-# Afterwards, make sure _manifest_exclude is there, so Silverstripe never scans the
-# cache folder for classes.
+# Print the cache folder Silverstripe really uses, after an optional prefix
+# ("${RECOVER_AS[@]}"). It depends on the user: by default it is
+# /tmp/silverstripe-cache-<...>/<user name>, unless SS_TEMP_PATH is set.
+# Prints nothing if Silverstripe can't tell (e.g. vendor/ is broken).
+silverstripe_temp_path() {
+    { "$@" php -d display_errors=0 <<'PHP' 2>/dev/null || true; } | sed -n 's/^SAKE_TEMP_PATH=//p'
+<?php
+require 'vendor/autoload.php';
+echo "\nSAKE_TEMP_PATH=", TEMP_PATH, "\n";
+PHP
+}
+
+# Remove everything in cache folder $1, including hidden files (compiled templates are
+# called .cache*). Uses find and not "rm $1/*": that skips hidden files, and quietly does
+# nothing if this user can't list the folder.
+empty_cache_dir() {
+    $SUDO find "$1" -mindepth 1 -maxdepth 1 ! -name _manifest_exclude ! -name '.git*' \
+        ! -name .htaccess -exec rm -rf {} +
+}
+
+# Clear the Silverstripe cache folders: the web user's, this user's, and TEMP_PATH from
+# .env if set. Only if it really is a cache folder (see is_cache_dir). Afterwards, make
+# sure _manifest_exclude is there, so Silverstripe never scans it for classes.
 clear_temp_path() {
-    [ -n "${TEMP_PATH:-}" ] && [ -d "$TEMP_PATH" ] || return 0
-    local real
-    real=$(realpath "$TEMP_PATH")
-    if is_cache_dir "$real"; then
-        echo "Clearing cache: $real"
-        $SUDO rm -rf "${real:?}"/* || warn "could not remove everything in $real (files owned by another user? run with sudo rights)"
-        $SUDO touch "$real/_manifest_exclude" || warn "could not create $real/_manifest_exclude"
-    else
-        warn "not clearing TEMP_PATH '$TEMP_PATH': $CACHE_DIR_PROBLEM."
+    local dir real seen=" "
+    local dirs=("${TEMP_PATH:-}")
+    dirs+=("$(silverstripe_temp_path "${RECOVER_AS[@]}")")
+    dirs+=("$(silverstripe_temp_path)")
+    for dir in "${dirs[@]}"; do
+        [ -n "$dir" ] && $SUDO test -d "$dir" || continue
+        real=$($SUDO realpath "$dir") || continue
+        [[ $seen == *" $real "* ]] && continue
+        seen+="$real "
+        if is_cache_dir "$real"; then
+            echo "Clearing cache: $real"
+            # A visitor can write a new cache file while we delete, so try twice
+            empty_cache_dir "$real" 2>/dev/null || { sleep 1; empty_cache_dir "$real"; } ||
+                warn "could not remove everything in $real (files owned by another user? run with sudo rights)"
+            $SUDO touch "$real/_manifest_exclude" || warn "could not create $real/_manifest_exclude"
+        else
+            warn "not clearing cache folder '$dir': $CACHE_DIR_PROBLEM."
+        fi
+    done
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Flush the web site itself.
+#
+# "sake dev/build flush=all" is not enough, even as the web user: Silverstripe picks its
+# cache type from the PHP settings (see DefaultCacheFactory), and those differ:
+#   web with APCu:                memory (APCu) + plain files
+#   web with OPcache, no APCu:    .php files
+#   command line (by default):    plain files
+# Silverstripe 6 uses plain files for both, but .php files if opcache.enable_cli is on, and
+# APCu on top if SS_IN_MEMORY_CACHE_FACTORY in .env says so.
+# A flush on the command line removes the files, but not what the web has in memory: APCu
+# keeps it until it expires, OPcache can serve a removed .php file for a few seconds more.
+# The web site can then run new code with the old config, e.g. a server error in /admin,
+# until somebody opens ?flush=all. Only a web request can clear all of it: ask for one.
+# ---------------------------------------------------------------------------
+
+# $1 = schedule: leave a note in the web site's cache, so its next request flushes (what
+# ?flush does as well). $1 = check: only look. The note goes into both kinds of cache
+# files (plain and .php, see above), because the web site only reads one of them. (The
+# third try is for Silverstripe 6 with .php files plus APCu.) Prints one word for each: "pending" (the note is there), "none" or "unknown".
+web_flush_note() {
+    web_flush_note_in "$1" -d apc.enable_cli=1 -d opcache.enable_cli=0
+    web_flush_note_in "$1" -d apc.enable_cli=0 -d opcache.enable_cli=1
+    web_flush_note_in "$1" -d apc.enable_cli=1 -d opcache.enable_cli=1
+}
+web_flush_note_in() {
+    local action=$1 result
+    shift
+    result=$({ "${RECOVER_AS[@]}" php -d display_errors=0 "$@" -- "$action" 2>/dev/null <<'PHP' || true; } | sed -n 's/^SAKE_FLUSH=//p'
+<?php
+require 'vendor/autoload.php';
+$kernel = new \SilverStripe\Core\CoreKernel(BASE_PATH);
+$manifest = $kernel->getClassLoader()->getManifest();
+if ($argv[1] === 'schedule') {
+    $manifest->scheduleFlush();
+    // Forget this process's own copy, to see if the note really got into the files
+    if (function_exists('apcu_clear_cache')) {
+        apcu_clear_cache();
+    }
+}
+echo "\nSAKE_FLUSH=", $manifest->isFlushScheduled() ? 'pending' : 'none', "\n";
+PHP
+    )
+    echo "${result:-unknown}"
+}
+
+# Make the web site flush on its next request, then load a page so that it happens now.
+# Must come after everything that changes code or cache. Never calls fail().
+flush_web_site() {
+    local url i trigger="" noteBefore=() noteAfter=() how="the next page view will flush the site"
+    # 1. Silverstripe's own SS_FLUSH_ON_DEPLOY, if it is in .env: touch that file
+    if [ -n "${SS_FLUSH_ON_DEPLOY+set}" ] && [ "${SS_FLUSH_ON_DEPLOY,,}" != false ]; then
+        trigger="./${SS_FLUSH_ON_DEPLOY#/}"
+        [ "${SS_FLUSH_ON_DEPLOY,,}" = true ] &&
+            trigger=vendor/silverstripe/framework/src/Core/Startup/DeployFlushDiscoverer.php
+        touch "$trigger" 2>/dev/null || $SUDO touch "$trigger" || {
+            warn "could not touch $trigger (SS_FLUSH_ON_DEPLOY)"
+            trigger=""
+        }
     fi
+    # 2. The note in the cache: needs nothing in .env, and shows whether it was picked up
+    mapfile -t noteBefore < <(web_flush_note schedule)
+
+    if [ "$healthCheck" != off ]; then
+        # /admin as well: the first page may come from a static cache or a CDN
+        for url in "$CHECK_URL" "$ADMIN_URL"; do
+            [ -n "$url" ] || continue
+            site_status "$url"
+            mapfile -t noteAfter < <(web_flush_note check)
+            # Only the web site removes the note, after flushing
+            for i in 0 1 2; do
+                if [ "${noteBefore[i]:-}" = pending ] && [ "${noteAfter[i]:-}" = none ]; then
+                    echo "The web site has flushed itself."
+                    return 0
+                fi
+            done
+        done
+        how="$CHECK_URL was loaded, which flushes the site"
+    fi
+
+    if [ -n "$trigger" ]; then
+        echo "Flush requested with SS_FLUSH_ON_DEPLOY ($trigger): $how."
+    elif [ "$healthCheck" = off ] && [[ " ${noteBefore[*]} " == *" pending "* ]]; then
+        echo "Flush requested: $how."
+    else
+        warn "could not confirm that the web site flushed itself: it seems to use another cache folder or PHP setup than the command line (e.g. a private /tmp). If /admin gives an error, open ?flush=all. To fix this for good, add this line to .env: SS_FLUSH_ON_DEPLOY=\".release-flush\""
+    fi
+    return 0
 }
 
 # ---------------------------------------------------------------------------
@@ -848,6 +988,8 @@ EOF
 # "Does the site load?" check, and the dev-mode rebuild that usually fixes it.
 # ---------------------------------------------------------------------------
 CHECK_URL=""       # page to load; empty = no check
+ADMIN_URL=""       # the CMS of the same site
+adminCheck=off     # on = /admin worked before the release, so check it afterwards too
 healthCheck=off    # on = a site that stops loading fails the release (and rolls back)
                    # norollback = the site was already down before: try to fix, never roll back
 SITE_CODE=000 SITE_BYTES=0
@@ -871,16 +1013,16 @@ http_get() {
     printf '%s' "${out:-000 0}"
 }
 
-# Load CHECK_URL once (bypassing page caches) and set SITE_CODE / SITE_BYTES.
+# Load $1 (default: CHECK_URL) once (bypassing page caches) and set SITE_CODE / SITE_BYTES.
 # SITE_CODE is 000 if there was no HTTP answer at all. Tried WITHOUT basic auth
 # first; only on a 401 (and with SS_BASIC_AUTH_USER set) again WITH it.
 # SITE_AUTH says how the last answer was got: "", "with basic auth" or
 # "basic auth REJECTED".
 SITE_AUTH=""
 site_status() {
-    local url out sep="?"
-    [[ $CHECK_URL == *\?* ]] && sep="&"
-    url="${CHECK_URL}${sep}sake-release-check=$(date +%s)"
+    local url=${1:-$CHECK_URL} out sep="?"
+    [[ $url == *\?* ]] && sep="&"
+    url="${url}${sep}sake-release-check=$(date +%s)"
     SITE_AUTH=""
     out=$(http_get "$url")
     if [ "${out%% *}" = 401 ] && [ -n "${SS_BASIC_AUTH_USER:-}" ]; then
@@ -910,11 +1052,11 @@ site_is_down() {
     return 1
 }
 
-# Try a few times: the first request after a flush can be slow or can fail once.
+# Does $1 (default: CHECK_URL) load? Try a few times: the first request after a flush can be slow or can fail once.
 site_loads() {
     local i
     for i in 1 2 3; do
-        site_status
+        site_status "${1:-$CHECK_URL}"
         site_is_down || return 0
         [ "$i" -lt 3 ] && sleep 5
     done
@@ -942,22 +1084,28 @@ resolve_web_user() {
         if [ "$CAN_BECOME_USER" = true ] && sudo -n -u "$WEB_USER" true 2>/dev/null; then
             RECOVER_AS=(sudo -n -u "$WEB_USER")
         else
-            warn "the web server runs as $WEB_USER but this user can't sudo to it without a password; the dev-mode rebuild will run as $(id -un)"
+            warn "the web server runs as $WEB_USER but this user can't sudo to it without a password; its cache can only be flushed through the web site, and the dev-mode rebuild will run as $(id -un)"
             WEB_USER=$(id -un)
         fi
     fi
 }
 
 # Check the site loads; if it doesn't, clear the cache and run dev/build in dev mode as
-# the web server user, then check again. Returns 1 only if the site still doesn't
-# load. Never calls fail() (safe inside rollback()).
+# the web server user, then check again. Does the same if only /admin is broken, but
+# returns 1 only if the site itself still doesn't load. Never calls fail() (safe inside rollback()).
 site_loads_or_recover() {
     [ "$healthCheck" = off ] && return 0
+    local what="the site"
     if site_loads; then
         echo "The site loads ($(site_code_text))."
-        return 0
+        [ "$adminCheck" = on ] || return 0
+        if site_loads "$ADMIN_URL"; then
+            echo "The CMS loads ($(site_code_text)): $ADMIN_URL"
+            return 0
+        fi
+        what="the CMS ($ADMIN_URL)"
     fi
-    warn "the site does not load (HTTP $SITE_CODE, $SITE_BYTES bytes): trying a dev-mode rebuild"
+    warn "$what does not load (HTTP $SITE_CODE, $SITE_BYTES bytes): trying a dev-mode rebuild"
     clear_temp_path
     if [ -d public/.cache ]; then
         $SUDO rm -rf public/.cache/* || warn "could not clear public/.cache"
@@ -969,7 +1117,13 @@ site_loads_or_recover() {
     echo "   SS_ENVIRONMENT_TYPE=dev SS_ALLOW_AS_DEV_SITE=true ${BUILD_CMD[*]}"
     sake_build "${RECOVER_AS[@]}" env SS_ENVIRONMENT_TYPE=dev SS_ALLOW_AS_DEV_SITE=true ||
         warn "the dev-mode dev/build failed (exit code $?)"
+    flush_web_site
     if site_loads; then
+        if [ "$adminCheck" = on ] && ! site_loads "$ADMIN_URL"; then
+            warn "the site loads, but the CMS still does not (HTTP $SITE_CODE): $ADMIN_URL. Check the PHP/Silverstripe error log."
+            adminBroken=true
+            return 0
+        fi
         echo "The site loads again after the dev-mode rebuild ($(site_code_text))."
         siteNeededRecovery=true
         return 0
@@ -978,6 +1132,7 @@ site_loads_or_recover() {
     return 1
 }
 siteNeededRecovery=false
+adminBroken=false
 
 # GET $1 with wget (when curl is missing) and print the HTTP code (000 = no answer).
 # With $2 = auth, the basic auth from .env goes in through a private temporary
@@ -1280,7 +1435,7 @@ fix_release_file_ownership() {
     local f notWritable=() me
     [ "$(id -u)" = 0 ] && return 0
     me=$(id -un)
-    for f in .release.lock release.log .release-failed release-running _release_logs _diffs __backups; do
+    for f in .release.lock .release-flush release.log .release-failed release-running _release_logs _diffs __backups; do
         [ -e "$f" ] && [ ! -w "$f" ] && notWritable+=("$f")
     done
     [ "${#notWritable[@]}" -eq 0 ] && return 0
@@ -1396,6 +1551,9 @@ if [ "$backupOnly" != true ]; then
         die "only ${freeMb:-?} MB free on this disk; at least $MIN_FREE_MB MB is needed (SS_RELEASE_MIN_FREE_MB)"
     echo "Tools OK, ${freeMb} MB free."
 
+    # Whose cache to clear and flush
+    resolve_web_user
+
     # Does the site load right now? Decides whether "site loads" is checked afterwards.
     CHECK_URL=${SS_RELEASE_CHECK_URL:-${SS_BASE_URL:-}}
     if [ -z "$CHECK_URL" ]; then
@@ -1403,7 +1561,6 @@ if [ "$backupOnly" != true ]; then
     elif ! command -v curl &>/dev/null; then
         warn "curl is not installed: the 'site loads' check is skipped."
     else
-        resolve_web_user
         site_status
         if [ "$SITE_CODE" = 000 ]; then
             warn "$CHECK_URL can't be reached from this server (DNS, TLS or firewall?): the 'site loads' check is skipped. Set SS_RELEASE_CHECK_URL to a URL that works from here."
@@ -1417,6 +1574,18 @@ if [ "$backupOnly" != true ]; then
                 warn "the site asks for a login and SS_BASIC_AUTH_USER/SS_BASIC_AUTH_PASSWORD were refused, so the check only sees that PHP answers (HTTP 401), not that the page works."
             elif [ "$SITE_CODE" = 401 ]; then
                 warn "the site asks for a login (HTTP 401) and SS_BASIC_AUTH_USER is not set, so the check only sees that PHP answers, not that the page works."
+            fi
+            # The CMS too: it can be broken while the home page is fine
+            ADMIN_URL=${SS_BASE_URL:-}
+            [ -n "$ADMIN_URL" ] || ADMIN_URL=$(grep -oE '^https?://[^/?#]+' <<<"$CHECK_URL" || true)
+            if [ -n "$ADMIN_URL" ]; then
+                ADMIN_URL="${ADMIN_URL%/}/admin"
+                site_status "$ADMIN_URL"
+                if [ "$SITE_CODE" != 000 ] && ! site_is_down; then
+                    adminCheck=on
+                else
+                    warn "$ADMIN_URL does not load before the release (HTTP $SITE_CODE), so it is not checked afterwards."
+                fi
             fi
         fi
     fi
@@ -1667,6 +1836,10 @@ if [ -d public/.cache ]; then
     $SUDO rm -rf public/.cache/* || warn "could not clear public/.cache"
 fi
 
+# Last, when code, database and cache folders are all final
+step "Flushing the web site"
+flush_web_site
+
 if [ "$healthCheck" != off ]; then
     step "Checking the site loads"
     if ! site_loads_or_recover; then
@@ -1701,4 +1874,7 @@ if [ "$siteNeededRecovery" = true ]; then
     else
         warn "the site only loaded after the dev-mode rebuild. Worth checking: cache folder permissions, and whether PHP's opcache needs a php-fpm reload after a release."
     fi
+fi
+if [ "$adminBroken" = true ]; then
+    warn "the CMS worked before this release but does not load now: $ADMIN_URL. The release was NOT rolled back, because the site itself loads."
 fi
