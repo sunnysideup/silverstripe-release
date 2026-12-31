@@ -1005,15 +1005,18 @@ basic_auth_config() {
 
 # GET $1 with curl and print "<http code> <bytes>". With $2 = auth, sends the basic
 # auth from .env. Follows redirects (curl only sends the login to the same host).
+# The no-cache headers ask any cache on the way (CDN, proxy) for a fresh page.
 http_get() {
     local url=$1 cfg="" out
     [ "${2:-}" = auth ] && cfg=$(basic_auth_config)
     out=$(curl -sS -o /dev/null -w '%{http_code} %{size_download}' -L --max-redirs 5 \
-        --max-time 30 --config <(printf '%s\n' "$cfg") "$url" 2>/dev/null) || true
+        --max-time 30 -H 'Cache-Control: no-cache' -H 'Pragma: no-cache' \
+        --config <(printf '%s\n' "$cfg") "$url" 2>/dev/null) || true
     printf '%s' "${out:-000 0}"
 }
 
-# Load $1 (default: CHECK_URL) once (bypassing page caches) and set SITE_CODE / SITE_BYTES.
+# Load $1 (default: CHECK_URL) once and set SITE_CODE / SITE_BYTES. Cache buster: every
+# call adds a new ?sake-release-check=<nanoseconds>, so no two checks share a URL.
 # SITE_CODE is 000 if there was no HTTP answer at all. Tried WITHOUT basic auth
 # first; only on a 401 (and with SS_BASIC_AUTH_USER set) again WITH it.
 # SITE_AUTH says how the last answer was got: "", "with basic auth" or
@@ -1022,7 +1025,7 @@ SITE_AUTH=""
 site_status() {
     local url=${1:-$CHECK_URL} out sep="?"
     [[ $url == *\?* ]] && sep="&"
-    url="${url}${sep}sake-release-check=$(date +%s)"
+    url="${url}${sep}sake-release-check=$(date +%s%N)"
     SITE_AUTH=""
     out=$(http_get "$url")
     if [ "${out%% *}" = 401 ] && [ -n "${SS_BASIC_AUTH_USER:-}" ]; then
