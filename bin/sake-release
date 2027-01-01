@@ -93,6 +93,14 @@ After the release, the site must load:
     /admin is checked in the same way, but if only /admin stays broken you get a
     warning, not a rollback.
 
+At the end of a release:
+    The last thing shown is a summary: what was done, what was skipped (yellow) and, at
+    the very bottom in red, what still has to be done by hand. That includes database
+    migrations: if sunnysideup/database-migrations is installed, the script asks it
+    which migrations have not been run yet or have failed. It never runs them itself.
+    It also says whether Composer only installed what is in composer.lock (the default) or
+    updated (-u), how many updates are waiting, and if composer.lock needs attention.
+
 When a release fails:
     git fetch, composer and dev/build are retried once automatically. If it still
     fails (or you press CTRL+C) after the code was changed, the previous version is
@@ -147,10 +155,26 @@ BACKUP_FILE=""
 backupMade=false
 DIFF_SAVED="none"
 RUN_LOG=""
-RED="" YELLOW="" GREEN="" RESET=""
+RED="" REDBAR="" YELLOW="" GREEN="" RESET=""
 if [ -t 1 ]; then
-    RED=$'\e[1;31m' YELLOW=$'\e[1;33m' GREEN=$'\e[1;32m' RESET=$'\e[0m'
+    RED=$'\e[1;31m' REDBAR=$'\e[1;97;41m' YELLOW=$'\e[1;33m' GREEN=$'\e[1;32m' RESET=$'\e[0m'
 fi
+
+# What print_summary shows at the end of a release
+cacheProblems=()         # cache folders that could not be cleared
+publicCacheProblem=false
+flushState=""            # done, next (on the next page view) or unconfirmed
+siteLoginOnly=false      # the check only got as far as a login prompt
+siteStillDown=false
+permissionsSkipped=false
+backupBranch="" aheadCount=0
+pingState=""             # empty = not set up, ok, or what went wrong
+composerUpdates=""       # packages "composer update" would change; empty = not checked
+composerLockOld=false    # composer.json was changed without updating composer.lock
+composerLockChanged=false # composer.lock on this server differs from the one in git
+migrationState=none      # none = module not installed, checked, or unknown = could not check
+migrationError=""
+migrationsPending=() migrationsFailed=() migrationsChanged=()
 
 step() {
     currentStep=$1
@@ -189,10 +213,12 @@ notify_failure() {
     fi
 
     if [ -n "${SS_RELEASE_FAIL_EMAIL:-}" ]; then
-        local dsn=${SS_RELEASE_FAIL_SMTP:-${MAILER_DSN:-}}
+        local dsn=${SS_RELEASE_FAIL_SMTP:-${MAILER_DSN:-}} dsnName=MAILER_DSN
+        # Only ever show the name of the setting: its value has the password in it
+        [ -n "${SS_RELEASE_FAIL_SMTP:-}" ] && dsnName=SS_RELEASE_FAIL_SMTP
         if [[ $dsn == smtp://* || $dsn == smtps://* ]] && command -v curl &>/dev/null; then
             send_smtp_mail "$dsn" "$SS_RELEASE_FAIL_EMAIL" "$subject" "$body" ||
-                warn "the failure email could not be sent through the SMTP server in ${SS_RELEASE_FAIL_SMTP:+SS_RELEASE_FAIL_SMTP}${SS_RELEASE_FAIL_SMTP:-MAILER_DSN}"
+                warn "the failure email could not be sent through the SMTP server in $dsnName (see .env)"
         elif command -v mail &>/dev/null; then
             printf '%s\n' "$body" | timeout 30 mail -s "$subject" "$SS_RELEASE_FAIL_EMAIL" ||
                 warn "the failure email could not be sent"
@@ -400,9 +426,7 @@ rollback() {
             warn "SRI refresh failed during rollback (the site itself is back)"
     fi
     [ "$runAsWebUser" != true ] && clear_temp_path
-    if [ -d public/.cache ]; then
-        $SUDO rm -rf public/.cache/* || warn "could not clear public/.cache"
-    fi
+    clear_public_cache
     flush_web_site
     if [ "$healthCheck" = on ] && ! site_loads_or_recover; then
         echo "The previous version does not load either." >&2
@@ -721,6 +745,7 @@ clear_temp_path() {
     local dirs=("${TEMP_PATH:-}")
     dirs+=("$(silverstripe_temp_path "${RECOVER_AS[@]}")")
     dirs+=("$(silverstripe_temp_path)")
+    cacheProblems=()
     for dir in "${dirs[@]}"; do
         [ -n "$dir" ] && $SUDO test -d "$dir" || continue
         real=$($SUDO realpath "$dir") || continue
@@ -729,13 +754,26 @@ clear_temp_path() {
         if is_cache_dir "$real"; then
             echo "Clearing cache: $real"
             # A visitor can write a new cache file while we delete, so try twice
-            empty_cache_dir "$real" 2>/dev/null || { sleep 1; empty_cache_dir "$real"; } ||
+            empty_cache_dir "$real" 2>/dev/null || { sleep 1; empty_cache_dir "$real"; } || {
                 warn "could not remove everything in $real (files owned by another user? run with sudo rights)"
+                cacheProblems+=("$real: some files could not be removed (owned by another user?)")
+            }
             $SUDO touch "$real/_manifest_exclude" || warn "could not create $real/_manifest_exclude"
         else
             warn "not clearing cache folder '$dir': $CACHE_DIR_PROBLEM."
+            cacheProblems+=("$dir: $CACHE_DIR_PROBLEM")
         fi
     done
+    return 0
+}
+
+clear_public_cache() {
+    publicCacheProblem=false
+    [ -d public/.cache ] || return 0
+    $SUDO rm -rf public/.cache/* || {
+        warn "could not clear public/.cache"
+        publicCacheProblem=true
+    }
     return 0
 }
 
@@ -812,6 +850,7 @@ flush_web_site() {
             for i in 0 1 2; do
                 if [ "${noteBefore[i]:-}" = pending ] && [ "${noteAfter[i]:-}" = none ]; then
                     echo "The web site has flushed itself."
+                    flushState="done"
                     return 0
                 fi
             done
@@ -819,11 +858,14 @@ flush_web_site() {
         how="$CHECK_URL was loaded, which flushes the site"
     fi
 
+    flushState="done"
+    [ "$healthCheck" = off ] && flushState=next
     if [ -n "$trigger" ]; then
         echo "Flush requested with SS_FLUSH_ON_DEPLOY ($trigger): $how."
     elif [ "$healthCheck" = off ] && [[ " ${noteBefore[*]} " == *" pending "* ]]; then
         echo "Flush requested: $how."
     else
+        flushState=unconfirmed
         warn "could not confirm that the web site flushed itself: it seems to use another cache folder or PHP setup than the command line (e.g. a private /tmp). If /admin gives an error, open ?flush=all. To fix this for good, add this line to .env: SS_FLUSH_ON_DEPLOY=\".release-flush\""
     fi
     return 0
@@ -1110,9 +1152,7 @@ site_loads_or_recover() {
     fi
     warn "$what does not load (HTTP $SITE_CODE, $SITE_BYTES bytes): trying a dev-mode rebuild"
     clear_temp_path
-    if [ -d public/.cache ]; then
-        $SUDO rm -rf public/.cache/* || warn "could not clear public/.cache"
-    fi
+    clear_public_cache
     # A variable set on the command line wins over .env (Silverstripe's EnvironmentLoader
     # never overwrites one that is already set), so only this one command runs as dev.
     set_sake_commands
@@ -1178,7 +1218,10 @@ ping_release() {
     fi
     # Show the ping URL without any user:password@ part
     local shown=${url/\/\/*@/\/\/}
+    pingState="HTTP $code$how"
+    [ "$code" = 000 ] && pingState="no answer"
     if [[ $code == 2* || $code == 3* ]]; then
+        pingState=ok
         echo "${GREEN}Release ping OK (HTTP $code$how): $shown${RESET}"
     elif [ "$code" = 401 ] && [ -n "$how" ]; then
         warn "release ping refused the basic auth login (HTTP 401): check SS_BASIC_AUTH_USER/SS_BASIC_AUTH_PASSWORD. URL: $shown. The release itself is fine."
@@ -1189,6 +1232,253 @@ ping_release() {
     else
         warn "release ping failed (HTTP $code$how). URL: $shown. The release itself is fine."
     fi
+    return 0
+}
+
+# Ask sunnysideup/database-migrations (if installed) which migrations still have to be
+# run. Only looks: it never runs one. It doesn't use "run-atomic-migrations dryrunonly=1",
+# because old versions of the module don't know that option and would really run them.
+# Never fails the release: the code and database are fine, somebody just has more to do.
+check_migrations() {
+    local tag kind name class
+    migrationState=none migrationError=""
+    migrationsPending=() migrationsFailed=() migrationsChanged=()
+    [ -d vendor/sunnysideup/database-migrations ] || return 0
+    step "Checking database migrations"
+    migrationState=unknown
+    while IFS=$'\t' read -r tag kind name class; do
+        [ "$tag" = SAKE_MIGRATION ] || continue
+        case "$kind" in
+        pending) migrationsPending+=("$name") ;;
+        failed | unsafe) migrationsFailed+=("$kind"$'\t'"$name"$'\t'"$class") ;;
+        changed) migrationsChanged+=("$name") ;;
+        error) migrationError=$name ;;
+        end) migrationState=checked ;;
+        esac
+    done < <("${RUN_AS[@]}" timeout 120 php -d display_errors=0 <<'PHP' 2>/dev/null || true
+<?php
+// One line per migration: SAKE_MIGRATION <tab> status <tab> name <tab> class (see --class)
+$say = static function (string ...$parts): void {
+    $parts = array_map(static fn ($part) => trim(preg_replace('/\s+/', ' ', $part)), $parts);
+    echo "\nSAKE_MIGRATION\t", implode("\t", $parts), "\n";
+};
+try {
+    require 'vendor/autoload.php';
+    (new \SilverStripe\Core\CoreKernel(BASE_PATH))->boot();
+    $api = \Sunnysideup\DatabaseMigrations\Api\AtomicMigrationApi::inst();
+    $canRunOne = method_exists($api, 'getRunOneCommand');
+    foreach ($api->getListOfMigrationTasks() as $entry) {
+        $model = $entry['Model'];
+        $task = $entry['Task'];
+        $class = $entry['ClassName'];
+        $name = ($task->getTitle() ?: $class) . ($task->getTitle() === $class ? '' : " ($class)");
+        if ($model->getHasRun() && !$model->getHasRunSuccessfully()) {
+            if (!$model->IgnoreChangesForever) {
+                $safe = !method_exists($task, 'canRunAgainOnFailure') || $task->canRunAgainOnFailure();
+                $say($safe ? 'failed' : 'unsafe', $name, $canRunOne ? $class : '');
+            }
+        } elseif ($model->getShouldRun()) {
+            $say('pending', $name);
+        } elseif (method_exists($model, 'getHasSignatureChanged') && $model->getHasSignatureChanged()) {
+            $say('changed', $name);
+        }
+    }
+    $say('end');
+} catch (\Throwable $error) {
+    $say('error', $error->getMessage());
+}
+PHP
+    )
+    if [ "$migrationState" = unknown ]; then
+        warn "could not check the database migrations${migrationError:+: $migrationError}"
+    else
+        echo "Not run yet: ${#migrationsPending[@]}, failed: ${#migrationsFailed[@]}."
+    fi
+    return 0
+}
+
+# What did Composer NOT do? A normal release runs "composer install": exactly what is in
+# composer.lock, never anything newer. Only looks (--dry-run), and never fails the release.
+check_composer() {
+    local out updated=$composerUpdate
+    [ "$SS_ENVIRONMENT_TYPE" = dev ] && updated=true
+    composerUpdates="" composerLockOld=false composerLockChanged=false
+    [ -f composer.lock ] || return 0
+    step "Checking for package updates"
+    git diff --quiet HEAD -- composer.lock 2>/dev/null || composerLockChanged=true
+    out=$(timeout 60 composer validate --no-check-all --no-check-publish --no-interaction --no-ansi 2>&1)
+    [[ $out == *"lock file is not up to date"* ]] && composerLockOld=true
+    if [ "$updated" = true ]; then
+        echo "composer update was run, nothing to check."
+        return 0
+    fi
+    if out=$(timeout 180 composer update --dry-run --no-interaction --no-progress --no-audit --no-ansi 2>&1); then
+        # The list is shown twice: for the lock file and for vendor/. Only use the first.
+        out=$(sed '/^Installing dependencies from lock file/,$d' <<<"$out" |
+            grep -E '^ +- (Locking|Upgrading|Downgrading|Removing) ')
+        composerUpdates=0
+        [ -n "$out" ] && composerUpdates=$(wc -l <<<"$out")
+        echo "${out:-Everything is up to date.}"
+    else
+        warn "could not check for package updates (composer update --dry-run failed)"
+    fi
+    return 0
+}
+
+# The very last thing on screen: what was done, what was skipped and, in red at the
+# bottom, everything that still has to be done by hand.
+print_summary() {
+    local bar="################################################################"
+    local ok=() skipped=() todo=() item text i kind name class count
+    local sudoPrefix="" runMigrations
+    [ "${#RUN_AS[@]}" -gt 0 ] && sudoPrefix="sudo -u $wwwDataUser "
+    runMigrations="${sudoPrefix}vendor/bin/sake dev/tasks/run-atomic-migrations"
+    [ "$SS_MAJOR" = 6 ] && runMigrations="${sudoPrefix}vendor/bin/sake tasks:run-atomic-migrations"
+
+    # --- Code, database, backup
+    ok+=("Code: $branch_name is now at $(git rev-parse --short HEAD) (was ${PREV_COMMIT:0:7})")
+    if [ "$composerUpdate" = true ] || [ "$SS_ENVIRONMENT_TYPE" = dev ]; then
+        ok+=("Composer: packages updated")
+    else
+        ok+=("Composer: packages installed from composer.lock (not updated)")
+        if [ -z "$composerUpdates" ]; then
+            skipped+=("Package updates: could not check if there are any")
+        elif [ "$composerUpdates" -gt 0 ]; then
+            skipped+=("Package updates: $composerUpdates NOT installed (listed under 'Checking for package updates' above)"$'\n'"Run composer update on your own machine, test, commit composer.lock and release again")
+        else
+            ok+=("Package updates: none waiting")
+        fi
+    fi
+    if [ "$composerLockOld" = true ]; then
+        todo+=("composer.json was changed without updating composer.lock, so that change is NOT installed"$'\n'"Run composer update on your own machine, commit composer.lock and release again")
+    fi
+    if [ "$composerLockChanged" = true ]; then
+        text="composer.lock on this server is not the one in git: commit it"
+        [ "$SS_ENVIRONMENT_TYPE" = dev ] || text+=", or the next release puts the old versions back"
+        todo+=("$text")
+    fi
+    ok+=("dev/build")
+    [ "$import" = true ] && ok+=("Import of $SS_IMPORT_SSPAK_EVERY_TIME")
+    if [ "$backupMade" = true ]; then
+        ok+=("Backup: $BACKUP_FILE")
+    else
+        skipped+=("Backup: none made this time (use -a)")
+    fi
+    if [ "$DIFF_SAVED" != none ]; then
+        text=${DIFF_SAVED#none (+ }
+        [ "$text" = "$DIFF_SAVED" ] || text=${text%)}
+        skipped+=("Local changes were found on this server. Copy saved in $text")
+    fi
+    if [ "$aheadCount" -gt 0 ] && [ -n "$backupBranch" ]; then
+        todo+=("$aheadCount commit(s) made on this server are not on origin, so they are NOT live."$'\n'"Push or delete the branch they are kept on: git push origin $backupBranch")
+    fi
+    if [ "$permissionsSkipped" = true ]; then
+        todo+=("Permissions (-p) were not changed: this needs sudo")
+    elif [ "$setPermissions" = true ]; then
+        ok+=("Permissions")
+    fi
+
+    # --- Migrations
+    case "$migrationState" in
+    none) skipped+=("Database migrations: not checked (sunnysideup/database-migrations is not installed)") ;;
+    unknown)
+        todo+=("Database migrations could not be checked${migrationError:+: $migrationError}"$'\n'"Look in the CMS: /admin/database-migration-admin")
+        ;;
+    checked)
+        count=${#migrationsPending[@]}
+        if [ "$count" -gt 0 ]; then
+            text="$count database migration$([ "$count" -eq 1 ] || echo s) not run yet:"
+            for item in "${migrationsPending[@]}"; do text+=$'\n'"- $item"; done
+            todo+=("$text"$'\n'"Run: $runMigrations")
+        fi
+        for item in "${migrationsFailed[@]}"; do
+            IFS=$'\t' read -r kind name class <<<"$item"
+            text="Database migration FAILED earlier: $name"$'\n'
+            if [ "$kind" = unsafe ]; then
+                text+="Not safe to run again: check the data and fix it by hand."
+                [ -n "$class" ] && text+=$'\n'"Then: $runMigrations --markdoneforever --class=\"$class\""
+            else
+                text+="Find out why, then run: $runMigrations${class:+ --class=\"$class\"}"
+            fi
+            todo+=("$text")
+        done
+        [ "$count" -eq 0 ] && [ "${#migrationsFailed[@]}" -eq 0 ] && ok+=("Database migrations: all done")
+        [ "${#migrationsChanged[@]}" -gt 0 ] &&
+            skipped+=("Database migrations: ${#migrationsChanged[@]} changed since being run (no need to run again)")
+        ;;
+    esac
+
+    # --- Cache and flush
+    if [ "${#cacheProblems[@]}" -eq 0 ] && [ "$publicCacheProblem" = false ]; then
+        ok+=("Caches cleared")
+    fi
+    for item in "${cacheProblems[@]}"; do todo+=("Cache folder not cleared: $item"); done
+    [ "$publicCacheProblem" = true ] && todo+=("Cache folder not cleared: public/.cache")
+    case "$flushState" in
+    done) ok+=("Web site flushed") ;;
+    next) skipped+=("Web site flush: happens on the next page view") ;;
+    *) todo+=("Could not confirm that the web site flushed itself: open ${CHECK_URL:-the site}?flush=all as an admin"$'\n'"To fix this for good, add to .env: SS_FLUSH_ON_DEPLOY=\".release-flush\"") ;;
+    esac
+
+    # --- Does it load?
+    if [ "$healthCheck" = off ]; then
+        skipped+=("'Site loads' check (see 'Pre-flight checks' above for why)")
+    elif [ "$siteStillDown" = true ]; then
+        todo+=("THE SITE DOES NOT LOAD (it didn't before the release either): $CHECK_URL")
+    else
+        if [ "$siteLoginOnly" = true ]; then
+            skipped+=("The site answers, but only its login prompt could be checked")
+        else
+            ok+=("The site loads")
+        fi
+        [ "$adminCheck" = on ] && [ "$adminBroken" = false ] && ok+=("The CMS loads")
+    fi
+    if [ "$adminBroken" = true ]; then
+        todo+=("THE CMS DOES NOT LOAD, but it did before this release: $ADMIN_URL"$'\n'"Check the PHP/Silverstripe error log. (Not rolled back, because the site itself loads.)")
+    elif [ "$healthCheck" = on ] && [ "$adminCheck" = off ] && [ -n "$ADMIN_URL" ]; then
+        todo+=("The CMS did not load before this release; check it by hand: $ADMIN_URL")
+    fi
+    if [ "$siteNeededRecovery" = true ]; then
+        text="The site only loaded after a dev-mode rebuild. Find out why, or it can happen again:"$'\n'
+        if [ "$WEB_USER" != "$(id -un)" ] && [ "${#RUN_AS[@]}" -eq 0 ]; then
+            text+="probably cache files the web server can't use. Run releases with -w $WEB_USER"
+        else
+            text+="check the cache folder permissions, and if PHP's opcache needs a php-fpm reload"
+        fi
+        todo+=("$text")
+    fi
+
+    # --- Ping
+    case "$pingState" in
+    "") skipped+=("Release ping: not set up (FIA_RELEASE_PING_URL)") ;;
+    ok) ok+=("Release ping") ;;
+    *) todo+=("Release ping was not received ($pingState)") ;;
+    esac
+
+    echo
+    echo "$bar"
+    echo "  SUMMARY: $branch_name on $(hostname):$PWD ($((SECONDS / 60))m $((SECONDS % 60))s)"
+    echo "$bar"
+    for item in "${ok[@]}"; do echo "  ${GREEN}[done]${RESET}    $item"; done
+    for item in "${skipped[@]}"; do echo "  ${YELLOW}[note]${RESET}    ${item//$'\n'/$'\n'            }"; done
+    echo "            Full output: $RUN_LOG"
+    echo
+    count=${#todo[@]}
+    if [ "$count" -eq 0 ]; then
+        echo "${GREEN}  RELEASE COMPLETE - NOTHING LEFT TO DO${RESET}"
+        echo
+        return 0
+    fi
+    text="  RELEASED, BUT $count THING$([ "$count" -eq 1 ] && echo ' IS' || echo 'S ARE') NOT DONE YET"
+    printf '%s%-64s%s\n' "$REDBAR" "$text" "$RESET"
+    for ((i = 0; i < count; i++)); do
+        echo
+        # Every line gets its own colour codes, so that grep/less keep it red
+        while IFS= read -r item; do
+            echo "${RED}$item${RESET}"
+        done < <(printf '%s\n' "${todo[i]}" | sed -e "1s/^/  $((i + 1)). /" -e '2,$s/^/     /')
+    done
+    echo
     return 0
 }
 
@@ -1209,6 +1499,14 @@ cleanup() {
     if [ -n "${SUDO_KEEPALIVE:-}" ]; then
         pkill -P "$SUDO_KEEPALIVE" 2>/dev/null
         kill "$SUDO_KEEPALIVE" 2>/dev/null
+    fi
+    # Let tee print the last lines, or the shell prompt can end up in the middle of them
+    if [ -n "${TEE_PID:-}" ]; then
+        exec >&- 2>&-
+        for _ in {1..30}; do
+            kill -0 "$TEE_PID" || break
+            sleep 0.1
+        done
     fi
     return 0
 }
@@ -1481,6 +1779,7 @@ exec > >(
     trap '' HUP
     exec tee -a -i --output-error=warn "$RUN_LOG" 9>&-
 ) 2>&1
+TEE_PID=$!
 
 if [ -f .release-failed ]; then
     echo "${YELLOW}################################################################"
@@ -1573,6 +1872,7 @@ if [ "$backupOnly" != true ]; then
         else
             healthCheck=on
             echo "Site loads now ($(site_code_text)): it will be checked again after the release (web user: $WEB_USER)."
+            [ "$SITE_CODE" = 401 ] && siteLoginOnly=true
             if [ "$SITE_AUTH" = "basic auth REJECTED" ]; then
                 warn "the site asks for a login and SS_BASIC_AUTH_USER/SS_BASIC_AUTH_PASSWORD were refused, so the check only sees that PHP answers (HTTP 401), not that the page works."
             elif [ "$SITE_CODE" = 401 ]; then
@@ -1809,6 +2109,7 @@ if [ "$setPermissions" = true ]; then
         $SUDO find "${permDirs[@]}" -type f -exec chmod 664 {} +
     else
         warn "-p needs sudo (to change files the web server created); permissions were not changed"
+        permissionsSkipped=true
     fi
 fi
 
@@ -1831,13 +2132,14 @@ if [ -d "./vendor/firesphere/cspheaders" ]; then
     retry_once sake_sri_refresh "${RUN_AS[@]}"
 fi
 
+# Before the cache is cleared, because this (like dev/build) can leave cache files behind
+check_migrations || true
+
 step "Clearing cache"
 if [ "$runAsWebUser" != true ]; then
     clear_temp_path
 fi
-if [ -d public/.cache ]; then
-    $SUDO rm -rf public/.cache/* || warn "could not clear public/.cache"
-fi
+clear_public_cache
 
 # Last, when code, database and cache folders are all final
 step "Flushing the web site"
@@ -1849,6 +2151,7 @@ if [ "$healthCheck" != off ]; then
         if [ "$healthCheck" = on ]; then
             fail "the site does not load after the release (HTTP $SITE_CODE), not even after a dev-mode rebuild"
         fi
+        siteStillDown=true
         warn "the site still does not load, but it didn't before the release either, so it is not rolled back."
     fi
 fi
@@ -1864,20 +2167,7 @@ trap - ERR
 if [ -n "${FIA_RELEASE_PING_URL:-}" ]; then
     step "Release ping"
     ping_release "${FIA_RELEASE_PING_URL%/}/$(git rev-parse HEAD)"
-else
-    echo
-    echo "No FIA_RELEASE_PING_URL in .env: no release ping sent."
 fi
 
-echo
-echo "${GREEN}Release of $branch_name complete ($(git rev-parse --short HEAD)).${RESET}"
-if [ "$siteNeededRecovery" = true ]; then
-    if [ "$WEB_USER" != "$(id -un)" ] && [ "${#RUN_AS[@]}" -eq 0 ]; then
-        warn "the site only loaded after the dev-mode rebuild. That usually means the release left cache files the web server ($WEB_USER) can't use: run releases with -w $WEB_USER."
-    else
-        warn "the site only loaded after the dev-mode rebuild. Worth checking: cache folder permissions, and whether PHP's opcache needs a php-fpm reload after a release."
-    fi
-fi
-if [ "$adminBroken" = true ]; then
-    warn "the CMS worked before this release but does not load now: $ADMIN_URL. The release was NOT rolled back, because the site itself loads."
-fi
+check_composer
+print_summary
